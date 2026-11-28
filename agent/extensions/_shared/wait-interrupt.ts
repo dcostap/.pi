@@ -1,3 +1,5 @@
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
 export type WaitInterruptReason = "steer" | "abort";
 
 export type InterruptibleWait = {
@@ -14,6 +16,16 @@ type WaitEntry = {
 
 export class WaitInterruptRegistry {
 	private readonly entries = new Set<WaitEntry>();
+
+	static forSession(pi: ExtensionAPI): WaitInterruptRegistry {
+		const waits = new WaitInterruptRegistry();
+		pi.on("input", event => {
+			if (event.streamingBehavior === "steer") waits.interruptForSteer();
+		});
+		// Anvil queues agent messages as custom messages, not user input.
+		pi.events.on("anvil:agent-steer", () => waits.interruptForSteer());
+		return waits;
+	}
 
 	begin(outerSignal?: AbortSignal): InterruptibleWait {
 		const entry: WaitEntry = {

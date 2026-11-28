@@ -65,7 +65,7 @@ describe("first-class CDP actions", () => {
     let commandCount = 0;
     let tool: any;
     chromeCdpExtension({
-      on() {}, registerCommand() { commandCount++; }, registerTool(definition: any) { tool = definition; },
+      events: { on() {} }, on() {}, registerCommand() { commandCount++; }, registerTool(definition: any) { tool = definition; },
     } as any);
     expect(commandCount).toBe(0);
     expect(tool.name).toBe("chrome_cdp");

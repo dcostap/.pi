@@ -925,7 +925,7 @@ export default function chromeCdpExtension(pi: ExtensionAPI) {
   let latestContext: ExtensionContext | undefined;
   let widgetTimer: ReturnType<typeof setInterval> | undefined;
   let closing = false;
-  const interrupts = new WaitInterruptRegistry();
+  const interrupts = WaitInterruptRegistry.forSession(pi);
   const refresh = () => {
     const active = downloads.list().filter(d => d.state === "running");
     if (latestContext?.mode === "tui") latestContext.ui.setWidget("chrome-downloads", active.length ? active.map(formatDownload) : undefined);
@@ -938,7 +938,6 @@ export default function chromeCdpExtension(pi: ExtensionAPI) {
     pi.sendMessage({ customType: "chrome-download-result", content: `${formatDownload(d)}\n${d.outputPath}`, display: true, details: d }, { deliverAs: "followUp", triggerTurn: true });
   });
   let downloads = createDownloads();
-  pi.on("input", event => { if (event.streamingBehavior === "steer") interrupts.interruptForSteer(); });
   pi.on("session_start", async (_event, ctx) => {
     closing = true;
     await downloads.shutdown();

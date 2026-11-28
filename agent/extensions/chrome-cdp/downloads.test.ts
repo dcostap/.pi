@@ -103,7 +103,7 @@ describe("managed downloads", () => {
       on(name: string, fn: any) { handlers.set(name, fn); },
       registerTool(value: any) { if (value.name === "chrome_cdp") tool = value; },
       sendMessage(message: any) { messages.push(message); },
-      events: { emit() {} },
+      events: { on() {}, emit() {} },
     } as any);
     const ctx = { cwd: root };
     try {
@@ -126,11 +126,11 @@ describe("managed downloads", () => {
     chromeCdpExtension({
       on(name: string, fn: any) { handlers.set(name, fn); },
       registerTool(value: any) { if (value.name === "chrome_cdp") tool = value; },
-      sendMessage() {}, events: { emit() {} },
+      sendMessage() {}, events: { on: (name: string, fn: Function) => handlers.set(name, fn), emit() {} },
     } as any);
     try {
       const pending = tool.execute("start", { action: "download", browserId: "test", url: url + "/slow", outputPath: "steer.txt" }, undefined, undefined, { cwd: root });
-      handlers.get("input")({ streamingBehavior: "steer" });
+      handlers.get("anvil:agent-steer")();
       const result = await pending;
       expect(result.details.download.state).toBe("running");
     } finally { await handlers.get("session_shutdown")(); }

@@ -14,7 +14,7 @@ export const BASH_TIMEOUT_DESCRIPTION = `Timeout in seconds. Defaults to and is 
 export function bashToolDescription(builtinDescription: string): string {
 	return `${builtinDescription.replace(/\s*Optionally provide a timeout in seconds\.\s*$/u, "")}
 
-The timeout defaults to and is capped at ${MAX_BLOCKING_SECONDS} seconds. A command that is still running when the timeout elapses, or when the user sends a message, is NOT killed: it is moved to the background with an ID (bg-N) usable with bash_bg_wait, bash_bg_status, and bash_bg_kill, and its completion is reported to you automatically. For servers, watchers, and other work known to be long-running, prefer bash_bg_start.`;
+The timeout defaults to and is capped at ${MAX_BLOCKING_SECONDS} seconds. A command that is still running when the timeout elapses, or when a steering message arrives, is NOT killed: it is moved to the background with an ID (bg-N) usable with bash_bg_wait, bash_bg_status, and bash_bg_kill, and its completion is reported to you automatically. For servers, watchers, and other work known to be long-running, prefer bash_bg_start.`;
 }
 
 export type BackgroundNoticeCause =
@@ -38,13 +38,13 @@ export function backgroundNotice(cause: BackgroundNoticeCause): string {
 			lines.push(`The command did not finish within ${cause.seconds}s, so it was moved to the background as ${cause.id}. It was NOT killed and is still running.`);
 			break;
 		case "bash-steer":
-			lines.push(`The user sent a message while the command was running, so it was moved to the background as ${cause.id}. It was NOT killed and is still running. Read and address the user's message first.`);
+			lines.push(`A steering message arrived. The command moved to the background as ${cause.id}. It was NOT killed and is still running. Read the message first.`);
 			break;
 		case "wait-timeout":
 			lines.push(`The wait timed out after ${cause.seconds}s. ${subject} still running; nothing was killed.`);
 			break;
 		case "wait-steer":
-			lines.push(`The user sent a message, which interrupted the wait. ${subject} still running; nothing was killed. Read and address the user's message first.`);
+			lines.push(`A steering message interrupted the wait. ${subject} still running; nothing was killed. Read the message first.`);
 			break;
 	}
 	lines.push(

@@ -9,6 +9,7 @@ function tools() {
   const registered = new Map<string, any>();
   let shutdown!: () => Promise<void>;
   chromeCdpExtension({
+    events: { on() {}, emit() {} },
     on(event: string, handler: any) { if (event === "session_shutdown") shutdown = handler; },
     registerTool(tool: any) { registered.set(tool.name, tool); },
   } as any);

@@ -113,7 +113,7 @@ describe("foreground bash", () => {
 		interrupts.interruptForSteer();
 		const result = await pending;
 
-		expect(result.content[0].text).toContain("The user sent a message");
+		expect(result.content[0].text).toContain("A steering message arrived");
 		expect(result.details.background).toMatchObject({ id: "bg-1", reason: "steer" });
 		expect(manager.get("bg-1")).toMatchObject({ status: "running", origin: "bash-steer" });
 	});

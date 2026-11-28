@@ -152,7 +152,7 @@ export function renderBackgroundToolResult(
 		const running = many.filter((view) => !view.settled).map((view) => view.id);
 		if (!options.isPartial && running.length > 0) {
 			const reason = details.interruptedBySteer
-				? "wait interrupted by your message"
+				? "wait interrupted by a steering message"
 				: `wait timed out${typeof details.timeoutSeconds === "number" ? ` after ${details.timeoutSeconds}s` : ""}`;
 			component.addChild(new Text(`\n${theme.fg("warning", `${reason} · still running: ${running.join(", ")}`)}`, 0, 0));
 		}
@@ -176,7 +176,7 @@ export function renderBackgroundToolResult(
 
 /** Status line added below a foreground bash result that moved to the background. */
 export function renderBashTransferLine(transfer: BashTransferView, theme: Theme): Text {
-	const reason = transfer.reason === "steer" ? "you sent a message" : `still running after ${transfer.timeoutSeconds}s`;
+	const reason = transfer.reason === "steer" ? "steering message arrived" : `still running after ${transfer.timeoutSeconds}s`;
 	return new Text(
 		`\n${theme.fg("warning", "→ moved to background as ")}${theme.fg("accent", theme.bold(transfer.id))}${theme.fg("muted", ` · ${reason}`)}`,
 		0,

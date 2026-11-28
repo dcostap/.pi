@@ -4,7 +4,7 @@ import { pathToFileURL } from "node:url";
 import extension from "./index.ts";
 
 let tool: any;
-extension({ on() {}, registerTool(value: any) { if (value.name === "chrome_cdp") tool = value; } } as any);
+extension({ events: { on() {} }, on() {}, registerTool(value: any) { if (value.name === "chrome_cdp") tool = value; } } as any);
 const theme = { fg: (_role: string, text: string) => text, bold: (text: string) => text };
 const cwd = resolve("chrome-test");
 const previous = process.env.PI_TEST_HYPERLINKS;

@@ -66,7 +66,7 @@ export default function backgroundProcessesExtension(pi: ExtensionAPI) {
 	let widgetLastRefreshAt = 0;
 	let expandedWidgetId: string | undefined;
 	let shuttingDown = false;
-	const interrupts = new WaitInterruptRegistry();
+	const interrupts = WaitInterruptRegistry.forSession(pi);
 
 	const publishManagedWork = () => {
 		const pending = manager?.list().some((snapshot) => !snapshot.settled) ?? false;
@@ -265,11 +265,6 @@ export default function backgroundProcessesExtension(pi: ExtensionAPI) {
 				wait.dispose();
 			}
 		},
-	});
-
-	pi.on("input", (event) => {
-		if (event.streamingBehavior !== "steer") return;
-		interrupts.interruptForSteer();
 	});
 
 	pi.registerTool({

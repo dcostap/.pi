@@ -56,7 +56,7 @@ describe("background notices", () => {
 			expect(notice).toContain("bash_bg_kill");
 		}
 		expect(backgroundNotice(causes[0])).toContain("did not finish within 480s, so it was moved to the background as bg-1");
-		expect(backgroundNotice(causes[1])).toContain("address the user's message first");
+		expect(backgroundNotice(causes[1])).toContain("Read the message first");
 		expect(backgroundNotice(causes[2])).toContain('bg-1, bg-2 are still running');
 	});
 

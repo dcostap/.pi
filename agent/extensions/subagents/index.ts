@@ -2835,7 +2835,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 	let hierarchyPublishedFingerprint: string | undefined;
 	let parentUpdateFlushScheduled = false;
 	let parentUpdateFlushRunning = false;
-	const waitInterrupts = new WaitInterruptRegistry();
+	const waitInterrupts = WaitInterruptRegistry.forSession(pi);
 	let lastPublishedPendingWork: boolean | undefined;
 	let ownTodoStatus: TodoStatus | undefined;
 	const externalManagedWork = new Map<string, boolean>();
@@ -3473,10 +3473,6 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 		renderResult(resultValue, options, theme, context) {
 			return textOrMarkdownResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent);
 		},
-	});
-
-	pi.on("input", (event) => {
-		if (event.streamingBehavior === "steer") waitInterrupts.interruptForSteer();
 	});
 
 	const IdSelector = Type.Object({

@@ -44,7 +44,7 @@ describe("Chrome CDP working directory", () => {
     const root = mkdtempSync(join(tmpdir(), "pi-cdp-download-cwd-"));
     const outputPath = `pi-cdp-cwd-${randomUUID()}.txt`;
     let tool: any;
-    chromeCdpExtension({ on() {}, registerTool(value: any) { tool = value; } } as any);
+    chromeCdpExtension({ events: { on() {}, emit() {} }, on() {}, registerTool(value: any) { tool = value; } } as any);
     try {
       const first = join(root, "first");
       const second = join(root, "second");
