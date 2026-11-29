@@ -338,19 +338,29 @@ export default function (pi: ExtensionAPI) {
             }
 
             // After a successful switch, ctx and pi belong to the old session. Do not use them.
-            await ctx.switchSession(destSessionFile, {
-                // Runs only after a successful switch, before the agent continues.
-                withSession: async (next) => {
-                    void trashFileBestEffort(sourceSessionFile);
-                    reportTerminalDirectory(targetCwd);
-                    if (!continueAgent) return;
-                    await next.sendMessage({
-                        customType: "move-session",
-                        content: `The session moved to ${targetCwd}. Your working directory is now ${targetCwd}. Continue the task there.`,
-                        display: true,
-                    }, { triggerTurn: true });
-                },
-            });
+            // Only this switch can transfer a reply channel. Never store it in a session file.
+            const key = Symbol.for("pi.sessionMove");
+            const host = process as NodeJS.Process & { [key]?: { source: string; destination: string; state: Map<string, string> } };
+            const move = { source: sourceSessionFile, destination: destSessionFile, state: new Map<string, string>() };
+            host[key] = move;
+            try {
+                await ctx.switchSession(destSessionFile, {
+                    // Runs only after a successful switch, before the agent continues.
+                    withSession: async (next) => {
+                        delete host[key];
+                        void trashFileBestEffort(sourceSessionFile);
+                        reportTerminalDirectory(targetCwd);
+                        if (!continueAgent) return;
+                        await next.sendMessage({
+                            customType: "move-session",
+                            content: `The session moved to ${targetCwd}. Your working directory is now ${targetCwd}. Continue the task there.`,
+                            display: true,
+                        }, { triggerTurn: true });
+                    },
+                });
+            } finally {
+                if (host[key] === move) delete host[key];
+            }
         },
     });
 }
