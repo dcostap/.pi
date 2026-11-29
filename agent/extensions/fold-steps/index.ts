@@ -27,7 +27,7 @@ type Tui = {
 	requestRender(): void;
 	handleViewportInput?(data: string): unknown;
 };
-type Plan = { hidden: Set<Component>; folds: Map<Component, FoldLine> };
+type Plan = { hidden: Set<Component>; folds: Map<Component, FoldLine>; tails: Map<Component, FoldLine> };
 type Piece = { component: Component; box: Box; owner: Component; index: number };
 type Kind = "step" | "glue" | "other";
 
@@ -51,7 +51,7 @@ function setHover(tui: Tui, piece?: Piece): void {
 
 function planFor(box: Box): Plan {
 	let plan = plans.get(box);
-	if (!plan) plans.set(box, plan = { hidden: new Set(), folds: new Map() });
+	if (!plan) plans.set(box, plan = { hidden: new Set(), folds: new Map(), tails: new Map() });
 	return plan;
 }
 
@@ -68,6 +68,8 @@ function renderPlanned(this: Box, width: number): string[] {
 		const fold = plan.folds.get(child);
 		if (fold) add(fold);
 		if (!plan.hidden.has(child)) add(child);
+		const tail = plan.tails.get(child);
+		if (tail) add(tail);
 	}
 	this.childLines = { width, children, parts, lines: parts.flat() };
 	return this.childLines.lines;
@@ -78,11 +80,11 @@ class FoldLine implements Component {
 
 	constructor(
 		private tui: Tui, private theme: Theme, private piece: Piece,
-		private steps: number, private open: boolean, private blank: boolean, private pad: number,
+		private label: string, private blank: boolean, private pad: number,
 	) {}
 
 	render(width: number): string[] {
-		const label = `${this.open ? "▾" : "▸"} ${this.steps} step${this.steps === 1 ? "" : "s"}`;
+		const label = this.label;
 		this.labelWidth = Math.min(visibleWidth(label), Math.max(0, width - this.pad));
 		const styled = hovered?.owner === this.piece.owner && hovered.index === this.piece.index
 			? this.theme.underline(label) : label;
@@ -113,17 +115,13 @@ class FoldLine implements Component {
 	invalidate() {}
 }
 
-function hasFinalAnswer(assistant: Assistant | undefined): assistant is Assistant {
-	const message = assistant?.lastMessage;
-	return !!assistant && !assistant.isStreaming && message?.stopReason === "stop" &&
-		message.content.some((part) => part.type === "text" && part.text?.trim());
-}
-
-// Saved transcripts do not record steering. A user message after a tool batch can continue it.
-function awaitsToolContinuation(assistant: Assistant | undefined): boolean {
-	const message = assistant?.lastMessage;
-	return message?.stopReason === "toolUse" || (message?.stopReason === "length" &&
-		message.content.some((part) => part.type === "toolCall"));
+function finished(last: Assistant, run: Run | undefined, nextInput: boolean): boolean {
+	const message = last.lastMessage;
+	if (last.isStreaming || !message || message.stopReason === "aborted" || message.stopReason === "error") return false;
+	if (run) return run.state === "settled";
+	// Replay has no run events. A later input closes the preceding segment.
+	return nextInput || message.stopReason === "stop" || (message.stopReason === "length" &&
+		!message.content.some((part) => part.type === "toolCall"));
 }
 
 function kind(component: Component, inAssistant: boolean): Kind {
@@ -159,9 +157,16 @@ function planTurn(tui: Tui, theme: Theme, chat: Box, turn: Component[], last: As
 		const open = expanded.get(first.owner)?.has(first.index) ?? false;
 		const steps = run.filter((piece) => piece.kind === "step").length;
 		// Tool components start with their own blank line; thinking follows a spacer in its message.
-		const fold = new FoldLine(tui, theme, first, steps, open, first.box === chat, last.outputPad ?? 1);
+		const pad = last.outputPad ?? 1;
+		const label = `${open ? "▾" : "▸"} ${steps} step${steps === 1 ? "" : "s"}`;
+		const fold = new FoldLine(tui, theme, first, label, first.box === chat, pad);
 		planFor(first.box).folds.set(first.component, fold);
-		if (!open) for (const piece of run) planFor(piece.box).hidden.add(piece.component);
+		if (open) {
+			const tail = flat[end]!;
+			planFor(tail.box).tails.set(tail.component, new FoldLine(tui, theme, first, "▴ Collapse steps", false, pad));
+		} else {
+			for (const piece of run) planFor(piece.box).hidden.add(piece.component);
+		}
 		start = -1;
 	};
 	flat.forEach((piece, index) => {
@@ -179,8 +184,8 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number, runs: Weak
 		let turn: Component[] = [];
 		let last: Assistant | undefined;
 		let run: Run | undefined;
-		const finish = () => {
-			if ((!run || run.state === "settled") && hasFinalAnswer(last)) planTurn(tui, theme, chat, turn, last);
+		const finish = (nextInput = false) => {
+			if (last && finished(last, run, nextInput)) planTurn(tui, theme, chat, turn, last);
 			turn = [];
 			last = undefined;
 			run = undefined;
@@ -193,9 +198,8 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number, runs: Weak
 				if (last && run !== nextRun) finish();
 				last = assistant;
 				run = nextRun;
-			} else if (!run && (child instanceof UserMessageComponent || child instanceof SkillInvocationMessageComponent) &&
-				!awaitsToolContinuation(last)) {
-				finish();
+			} else if (child instanceof UserMessageComponent || child instanceof SkillInvocationMessageComponent) {
+				finish(true);
 			}
 			turn.push(child);
 		}
@@ -225,11 +229,23 @@ export default function foldSteps(pi: ExtensionAPI) {
 	pi.on("message_end", ({ message }) => {
 		if (activeRun && message.role === "assistant") runs.set(message, activeRun);
 	});
+	pi.on("message_start", ({ message }) => {
+		// A delivered input, including an image-only steer, ends the previous segment.
+		if (activeRun && (message.role === "user" || message.role === "custom")) {
+			activeRun.state = "settled";
+			activeRun = { state: "working" };
+			current?.requestRender();
+		}
+	});
+	pi.on("turn_end", ({ message }) => {
+		// Pi passes the canonical assistant object here after message_end replacements.
+		if (activeRun && message.role === "assistant") runs.set(message, activeRun);
+	});
 	pi.on("agent_end", ({ messages }) => {
 		// Record finalized messages even if another extension replaced them in message_end.
 		if (!activeRun) return;
 		for (const message of messages) {
-			if (message.role === "assistant") runs.set(message, activeRun);
+			if (message.role === "assistant" && !runs.has(message)) runs.set(message, activeRun);
 		}
 	});
 	pi.on("agent_settled", ({ aborted }) => {

@@ -197,7 +197,9 @@ test("folds steps between texts of a finished turn and toggles on click", () => 
 	expect(open.join("\n")).toContain("Found it");
 	expect(open.join("\n")).not.toContain("I should look around");
 
-	click(chat, row);
+	const tail = open.findIndex((line) => line.includes("▴ Collapse steps"));
+	expect(tail).toBeGreaterThan(open.findIndex((line) => line.includes("Found it")));
+	click(chat, tail);
 	expect(lines(chat)).toEqual(folded);
 
 	const thinkingRow = folded.findIndex((line) => line.includes("▸ 1 step"));
@@ -318,21 +320,28 @@ function toolBatch(chat: Container, tui: unknown, path: string, onEnd?: Function
 	tool(chat, tui, path, path);
 }
 
-test("multiple steering messages keep their place and fold only when the run settles", () => {
+test("each delivered steer folds only the steps before it", () => {
 	const { chat, tui, handlers } = setup();
+	const steer = (text: string) => {
+		handlers.message_start!({ message: { role: "user" } });
+		user(chat, text);
+	};
 	handlers.agent_start!();
 	user(chat, "start the task");
 	toolBatch(chat, tui, "before.txt", handlers.message_end);
-	user(chat, "first steer");
+	expect(lines(chat).join("\n")).toContain("contents of before.txt");
+	steer("first steer");
 	toolBatch(chat, tui, "middle.txt", handlers.message_end);
-	user(chat, "second steer");
-	user(chat, "one more detail");
+	expect(lines(chat).join("\n")).not.toContain("contents of before.txt");
+	expect(lines(chat).join("\n")).toContain("contents of middle.txt");
+	steer("second steer");
+	steer("one more detail");
 	toolBatch(chat, tui, "after.txt", handlers.message_end);
 	assistant(chat, [{ type: "text", text: "Final answer." }], "stop", false, handlers.message_end);
 
 	const open = lines(chat).join("\n");
-	expect(open).not.toContain("▸");
-	for (const path of ["before.txt", "middle.txt", "after.txt"]) expect(open).toContain(`contents of ${path}`);
+	expect(open.match(/▸ 2 steps/g)).toHaveLength(2);
+	expect(open).toContain("contents of after.txt");
 
 	// A low-level end can lead to another run, not idle.
 	handlers.agent_end!({ messages: [] });
@@ -352,7 +361,6 @@ test("the next prompt cannot fold an aborted run with no final assistant message
 	handlers.agent_start!();
 	user(chat, "start the task");
 	toolBatch(chat, tui, "cancelled.txt", handlers.message_end);
-	user(chat, "steer before cancelling");
 	handlers.agent_settled!({ aborted: true });
 
 	handlers.agent_start!();
@@ -370,7 +378,6 @@ test("replayed transcripts fold across steering, but not past an aborted assista
 	const { chat, tui } = setup();
 	user(chat, "cancelled task");
 	toolBatch(chat, tui, "cancelled.txt");
-	user(chat, "interrupted steer");
 	assistant(chat, [{ type: "text", text: "Interrupted." }], "aborted");
 	user(chat, "new task");
 	toolBatch(chat, tui, "before.txt");
@@ -385,13 +392,55 @@ test("replayed transcripts fold across steering, but not past an aborted assista
 	expect(text).toMatch(/▸ 2 steps[\s\S]*successful steer[\s\S]*▸ 2 steps[\s\S]*Final answer\./);
 });
 
-test("a finished answer without text stays open", () => {
+test("a finished answer without text folds", () => {
 	const { chat, tui } = setup();
 	user(chat, "do it");
 	assistant(chat, [{ type: "toolCall", id: "t1", name: "read", arguments: { path: "a.ts" } }], "toolUse");
 	tool(chat, tui, "t1", "a.ts");
 	assistant(chat, [{ type: "thinking", thinking: "done" }], "stop");
-	expect(lines(chat).join("\n")).toContain("contents of a.ts");
+	expect(lines(chat).join("\n")).toContain("▸ 2 steps");
+});
+
+test("a steer without a visible row and a tool-only settlement both close their segments", () => {
+	const { chat, tui, handlers } = setup();
+	handlers.agent_start!();
+	toolBatch(chat, tui, "before.txt", handlers.message_end);
+	handlers.message_start!({ message: { role: "user" } });
+	toolBatch(chat, tui, "after.txt", handlers.message_end);
+	const open = lines(chat).join("\n");
+	expect(open).not.toContain("contents of before.txt");
+	expect(open).toContain("contents of after.txt");
+	handlers.agent_settled!({ aborted: false });
+	expect(lines(chat).join("\n").match(/▸ 2 steps/g)).toHaveLength(2);
+});
+
+test("a length stop folds steps but keeps the truncation warning visible", () => {
+	const { chat, tui } = setup();
+	toolBatch(chat, tui, "truncated.txt");
+	assistant(chat, [{ type: "text", text: "Partial answer" }], "length");
+	const text = lines(chat).join("\n");
+	expect(text).toContain("▸ 2 steps");
+	expect(text).toContain("Partial answer");
+	expect(text).toContain("Response was truncated");
+});
+
+test("an aborted follow-up does not reopen steps before a custom steer", () => {
+	const { chat, tui, handlers } = setup();
+	handlers.agent_start!();
+	const messages: unknown[] = [];
+	toolBatch(chat, tui, "done.txt", ({ message }: { message: object }) => {
+		// Another extension returned a replacement. turn_end carries Pi's canonical object.
+		handlers.message_end!({ message: { ...message } });
+		handlers.turn_end!({ message });
+		messages.push(message);
+	});
+	handlers.message_start!({ message: { role: "custom" } });
+	toolBatch(chat, tui, "unfinished.txt", handlers.message_end);
+	handlers.agent_end!({ messages });
+	handlers.agent_settled!({ aborted: true });
+	const text = lines(chat).join("\n");
+	expect(text).not.toContain("contents of done.txt");
+	expect(text).toContain("contents of unfinished.txt");
 });
 
 test("older finished turns fold while the newest turn runs", () => {
