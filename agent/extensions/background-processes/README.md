@@ -10,7 +10,7 @@ The extension replaces Pi's `bash` tool with a wrapper around Pi's own implement
 
 - The timeout is 8 minutes (480 seconds) by default. It is also the maximum. A larger `timeout` argument becomes 480.
 - When the timeout elapses, the command gets a background ID (`bg-N`). The tool result shows the output so far.
-- A steering message from the user or another Anvil agent moves the running command to the background in the same way.
+- A steering message from the user moves the command to the background, even if the user queued it before the command started. A steering message from another Anvil agent moves a running command to the background in the same way.
 - Esc (cancellation) still kills the command.
 
 The extension also owns the bash call renderer. It highlights Python heredocs (`_shared/bash-command-highlight.ts`). Do not register `bash` in a different extension: the two registrations conflict.
