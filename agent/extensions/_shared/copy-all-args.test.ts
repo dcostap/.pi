@@ -1,5 +1,23 @@
-import { describe, expect, test } from "bun:test";
-import { parseMessageLimit } from "../copy-all.ts";
+import { describe, expect, mock, test } from "bun:test";
+import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+
+const copy = mock(async (_text: string) => {});
+mock.module("@earendil-works/pi-coding-agent", () => ({ copyToClipboard: copy }));
+const { default: register, parseMessageLimit } = await import("../copy-all.ts");
+
+test("/copy-all sends the selected transcript to Pi's clipboard", async () => {
+  const registerCommand = mock();
+  register({ registerCommand } as unknown as ExtensionAPI);
+  const [, command] = registerCommand.mock.calls[0];
+  await command.handler("1", {
+    sessionManager: { getBranch: () => ["old", "最新 — text"].map(content => ({
+      type: "message", message: { role: "user", content },
+    })) },
+    isIdle: () => true,
+    ui: { notify: mock() },
+  });
+  expect(copy).toHaveBeenCalledWith("USER:\n最新 — text");
+});
 
 describe("parseMessageLimit", () => {
   test("treats an omitted argument as unlimited", () => {

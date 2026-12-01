@@ -1,7 +1,5 @@
-import { type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
-import { execSync, spawnSync } from "child_process";
+import { copyToClipboard, type ExtensionAPI, getAgentDir } from "@earendil-works/pi-coding-agent";
 import * as fs from "fs";
-import * as os from "os";
 import * as path from "path";
 import * as readline from "readline";
 
@@ -484,59 +482,6 @@ async function generateMarkdownFromSession(
 }
 
 /**
- * Copy text to clipboard (cross-platform)
- */
-function copyToClipboard(text: string): void {
-  if (process.platform === "darwin") {
-    execSync("pbcopy", { input: text });
-    return;
-  }
-
-  if (process.platform === "win32") {
-    // Do not pipe UTF-8 through powershell.exe stdin: Windows PowerShell often
-    // decodes stdin using the console code page, which turns Unicode into
-    // mojibake like "ÔÇö" and "ÔöÇ". Write UTF-8 to a temp file and have
-    // PowerShell read it explicitly as UTF-8 before placing it on the clipboard.
-    const tmpFile = path.join(
-      os.tmpdir(),
-      `pi-md-clipboard-${process.pid}-${Date.now()}.txt`
-    );
-    fs.writeFileSync(tmpFile, text, "utf8");
-
-    try {
-      const psPath = tmpFile.replace(/'/g, "''");
-      const result = spawnSync(
-        "powershell.exe",
-        [
-          "-NoProfile",
-          "-Command",
-          `$text = Get-Content -LiteralPath '${psPath}' -Raw -Encoding UTF8; Set-Clipboard -Value $text`,
-        ],
-        { encoding: "utf8" }
-      );
-
-      if (result.status !== 0) {
-        const err = result.stderr || result.error?.message || "PowerShell Set-Clipboard failed";
-        throw new Error(String(err).trim());
-      }
-    } finally {
-      try {
-        fs.unlinkSync(tmpFile);
-      } catch {
-        // best effort cleanup
-      }
-    }
-    return;
-  }
-
-  try {
-    execSync("xclip -selection clipboard", { input: text });
-  } catch {
-    execSync("xsel --clipboard --input", { input: text });
-  }
-}
-
-/**
  * Format date as YYYYMMDD_HHMMSS
  */
 function formatTimestamp(date: Date): string {
@@ -711,7 +656,7 @@ export default function (pi: ExtensionAPI) {
         const mode = exportAll ? " (full file)" : " (branch)";
 
         if (choice === "Copy to clipboard") {
-          copyToClipboard(result.content);
+          await copyToClipboard(result.content);
           ctx.ui.notify(`Copied to clipboard${suffix}${mode}`, "info");
           return;
         }
