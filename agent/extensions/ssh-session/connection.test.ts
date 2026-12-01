@@ -1,4 +1,5 @@
-import { describe, expect, mock, test } from "bun:test";
+import { describe, expect, mock, spyOn, test } from "bun:test";
+import { RootShell } from "./root-shell.ts";
 import { EventEmitter } from "node:events";
 
 // No network connection or local OpenSSH process runs in these tests.
@@ -58,7 +59,7 @@ class FakeChannel extends EventEmitter {
 mock.module("ssh2", () => ({ Client: FakeClient, utils: {} }));
 
 let startRoot: () => Promise<unknown>;
-mock.module("./root-shell.ts", () => ({ RootShell: { start: () => startRoot() } }));
+spyOn(RootShell, "start").mockImplementation(() => startRoot() as Promise<RootShell>);
 
 const { default: sshSessionExtension } = await import("./index.ts");
 
@@ -322,6 +323,7 @@ describe("multiple SSH connections", () => {
 			const result = await h.call({ action: "sudo_exec", session_id: "ssh-1", command: "id" });
 			expect(result.details.sessionId).toBe("ssh-1");
 			expect(execute).toHaveBeenCalledTimes(1);
+			expect(execute).toHaveBeenCalledWith("id", expect.any(String), expect.objectContaining({ timeoutMs: 120000 }));
 			await h.call({ action: "close", session_id: "ssh-2" });
 			expect(close).not.toHaveBeenCalled();
 			expect(await h.list()).toContain("Root access: authorized until disconnect");

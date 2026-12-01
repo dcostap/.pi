@@ -39,6 +39,8 @@ export class RootShell {
 	private queue: Promise<unknown> = Promise.resolve();
 	private closed = false;
 
+	get isClosed(): boolean { return this.closed; }
+
 	private constructor(private readonly channel: ClientChannel) {
 		channel.on("data", (chunk: Buffer) => this.receive(chunk));
 		channel.stderr.on("data", (chunk: Buffer) => this.receive(chunk));
@@ -184,16 +186,17 @@ export class RootShell {
 				reject(error);
 			};
 			pending.reject = cleanupAndReject;
-			pending.abortHandler = () => {
+			const interrupt = (reason: string) => {
+				// An interrupt can discard the shell's completion marker. Never wait for it or reuse this PTY.
+				this.fail(new Error(`${reason}; reconnect for sudo access`));
 				if (this.channel.writable) this.channel.write(Buffer.from([3]));
+				this.channel.close();
 			};
+			pending.abortHandler = () => interrupt("Privileged command aborted");
 			options.signal?.addEventListener("abort", pending.abortHandler, { once: true });
 			if (options.timeoutMs !== undefined) {
 				pending.timer = setTimeout(() => {
-					pending.abortHandler?.();
-					this.closed = true;
-					this.channel.close();
-					cleanupAndReject(new Error(`Privileged command timed out after ${options.timeoutMs}ms`));
+					interrupt(`Privileged command timed out after ${options.timeoutMs}ms`);
 				}, options.timeoutMs);
 			}
 			this.channel.write(buildRootCommand(command, cwd, pending.beginMarker, pending.endMarker));

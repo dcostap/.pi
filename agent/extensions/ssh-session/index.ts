@@ -48,7 +48,7 @@ const ToolParameters = Type.Object({
 	mode: Type.Optional(Type.Integer({ minimum: 0, maximum: 0o777, description: "Optional remote permission mode for upload, as an integer (for example 493 for 0755)" })),
 	title: Type.Optional(Type.String({ description: "Short title for bg_start" })),
 	job_ids: Type.Optional(Type.Array(Type.String({ minLength: 1 }), { minItems: 1, maxItems: 32 })),
-	timeout_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400 })),
+	timeout_seconds: Type.Optional(Type.Integer({ minimum: 1, maximum: 86_400, description: "sudo_exec defaults to 120 seconds" })),
 });
 
 interface ActiveSession {
@@ -311,11 +311,15 @@ export default function sshSessionExtension(pi: ExtensionAPI) {
 					try {
 						const result = await active.rootShell.execute(command, cwd, {
 							signal,
-							timeoutMs: params.timeout_seconds === undefined ? undefined : params.timeout_seconds * 1000,
+							timeoutMs: (params.timeout_seconds ?? 120) * 1000,
 							onData: (chunk) => capture.append(chunk),
 						});
 						return resultForSession(commandResult("sudo_exec", result.exitCode, capture.finish(), true));
 					} catch (error) {
+						if (active.rootShell?.isClosed) {
+							active.rootShell = undefined;
+							setStatus(ctx);
+						}
 						throw enrichCaptureError(error, capture.finish());
 					}
 				}

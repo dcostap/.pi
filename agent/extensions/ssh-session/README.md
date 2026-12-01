@@ -73,6 +73,7 @@ These messages do not change the tool or system-prompt prefix.
 - Each authorized connection uses one retained privileged PTY. Root access ends when that connection closes or Pi reloads or exits.
 - Background jobs run as the login user, without the sudo channel. Root logins also run background jobs as root.
 - The sudo channel runs one foreground command at a time, separately for each connection.
+- `sudo_exec` waits 120 seconds by default. Set `timeout_seconds` to change the limit. Cancellation or timeout closes only the sudo channel. Disconnect and reconnect for sudo access. Check the remote state before repeating an interrupted command.
 - Foreground and background command output is bounded to Pi's standard 50KB/2000-line inline limit. Complete merged output is streamed to a local temp file whenever it exceeds that limit.
 - Tool calls and results use Pi's Ctrl+O collapsed/expanded rendering convention; dump paths remain visible in collapsed results.
 - Remote commands require a POSIX `/bin/sh` environment.
