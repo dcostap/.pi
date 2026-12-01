@@ -2,11 +2,9 @@ import assert from "node:assert/strict";
 import { mock, test } from "bun:test";
 
 let provider = "claude-bridge";
-const signal = new AbortController().signal;
 
 mock.module("@earendil-works/pi-coding-agent", () => ({
 	getAgentDir: () => ".",
-	BorderedLoader: class { signal = signal; },
 	convertToLlm: (messages: unknown[]) => messages,
 	serializeConversation: (messages: unknown[]) => JSON.stringify(messages),
 }));
@@ -51,12 +49,13 @@ for (const selectedProvider of ["claude-bridge", "anthropic", "openai-codex"]) {
 		assert.equal(h.name, "Bridge naming request fix");
 		assert.equal(h.requests[0].model.provider, selectedProvider);
 		assert.equal(h.requests[0].context.messages.length, 1);
-		assert.deepEqual(h.requests[0].options, {
+		const { signal, ...options } = h.requests[0].options;
+		assert.ok(signal instanceof AbortSignal);
+		assert.deepEqual(options, {
 			apiKey: "test-key",
 			headers: { test: "header" },
 			maxTokens: 80,
 			...(selectedProvider === "claude-bridge" ? { cacheRetention: "none" } : {}),
-			signal,
 			sessionId: "test-session",
 		});
 	});
@@ -81,7 +80,6 @@ function harness({ name, replies }: { name?: string; replies: string[] }) {
 		command: (args: string) => command(args, ctx),
 	};
 	const ctx = {
-		waitForIdle: async () => {},
 		hasUI: true,
 		sessionManager: { getSessionId: () => "test-session", getBranch: () => entries, getEntries: () => entries },
 		modelRegistry: {
@@ -93,7 +91,6 @@ function harness({ name, replies }: { name?: string; replies: string[] }) {
 		ui: {
 			theme: { fg: (_color: string, text: string) => text },
 			setStatus: () => {},
-			custom: (factory: any) => new Promise((done) => factory({}, {}, {}, done)),
 			notify: (message: string, level: string) => { if (level !== "info") state.errors.push(message); },
 		},
 	};

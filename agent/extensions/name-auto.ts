@@ -4,13 +4,12 @@
  * Uses the configured fast cheap model to name the session.
  * - Automatic: after the first run of an unnamed session. While the model reports
  *   that the subject is still unknown, it tries again after later runs.
- * - Manual: `/name_auto [guidance]` renames now with the same code.
+ * - Manual: `/name_auto [guidance]` renames now with the same code, also while the agent works.
  * A name that the user sets with `/name` (or `--name`, as subagents do) is never replaced automatically.
  */
 
 import type { Message } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext, SessionEntry } from "@earendil-works/pi-coding-agent";
-import { BorderedLoader } from "@earendil-works/pi-coding-agent";
 import { FAST_CHEAP_ROLE, getModelRoleRequestOptions, resolveModelRole } from "./_shared/model-roles";
 
 const COMMAND = "name_auto";
@@ -237,6 +236,7 @@ async function suggestName(
 export default function nameAutoExtension(pi: ExtensionAPI) {
 	let pending = false;
 	let autoRun: { controller: AbortController; done: Promise<void> } | undefined;
+	let manualRun: AbortController | undefined;
 	// One failure stops automatic naming for this session, so a broken model setup does not warn on every run.
 	let autoFailed = false;
 
@@ -275,13 +275,13 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		autoRun?.controller.abort();
+		manualRun?.abort();
 	});
 
 	pi.registerCommand(COMMAND, {
 		description: "Ask the configured fast cheap model for a short session name and set it",
+		// Runs at once, also while the agent works, and uses the transcript as it is now.
 		handler: async (args, ctx) => {
-			await ctx.waitForIdle();
-
 			if (!ctx.hasUI) {
 				ctx.ui.notify("/name_auto requires interactive or RPC UI mode", "error");
 				return;
@@ -298,25 +298,17 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 			}
 
 			pending = true;
+			const controller = new AbortController();
+			manualRun = controller;
 			ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("accent", "naming…"));
 
 			try {
 				const currentName = pi.getSessionName();
 				const temporary = isTemporary(currentName, latestState(ctx));
-				const result = await ctx.ui.custom<Suggestion | { error: string } | null>((tui, theme, _keybindings, done) => {
-					const loader = new BorderedLoader(tui, theme, "Asking the fast cheap model for a name...");
-					loader.onAbort = () => done(null);
-					suggestName(ctx, currentName, temporary, args.trim() || undefined, loader.signal)
-						.then(done)
-						.catch((error) => done({ error: error instanceof Error ? error.message : String(error) }));
-					return loader;
-				});
-
-				if (result === null) {
-					ctx.ui.notify("Name generation cancelled", "info");
-					return;
-				}
-				if ("error" in result) throw new Error(result.error);
+				const result = await suggestName(ctx, currentName, temporary, args.trim() || undefined, controller.signal);
+				if (!result || controller.signal.aborted) return;
+				// A `/name` typed while the request ran wins.
+				if (pi.getSessionName() !== currentName) return;
 
 				apply(result, 1);
 				ctx.ui.notify(result.name === currentName ? `Name unchanged: ${result.name}` : `Session named: ${result.name}`, "info");
@@ -325,6 +317,7 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 				ctx.ui.notify(message.includes("MODEL PROBLEM") ? message : `/name_auto failed: ${message}`, "error");
 			} finally {
 				pending = false;
+				manualRun = undefined;
 				ctx.ui.setStatus(STATUS_KEY, undefined);
 			}
 		},
