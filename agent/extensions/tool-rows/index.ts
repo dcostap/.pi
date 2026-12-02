@@ -2,21 +2,26 @@ import { isAbsolute, relative } from "node:path";
 import { AssistantMessageComponent, ToolExecutionComponent, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, truncateToWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createSpinnerTicker, spinnerFrame } from "../_shared/spinner.ts";
+import { commandLines, programSpans } from "./shell.ts";
 
 // Pi has no transcript grouping API. This extension replaces the render of Pi's chat container. In fullscreen
 // mode, each run of consecutive calls to the same tool shows as one summary row. A click on the row shows
 // Pi's standard rendering of those calls. Container.handleMouse uses the layout that render records.
 
-type Box = Pick<Container, "children" | "render"> & { childLines?: Layout };
+type Box = Pick<Container, "children" | "render" | "handleMouse"> & { childLines?: Layout };
 type Layout = { width: number; children: Component[]; parts: string[][]; lines: string[] };
 type Call = {
 	toolName: string;
 	args: unknown;
 	cwd: string;
 	outputPad: number;
-	result?: { isError: boolean };
+	result?: { isError: boolean; details?: unknown };
 	isPartial: boolean;
+	// False for calls that wait for arguments, and for calls from a saved session that never got a result.
+	executionStarted: boolean;
 	hideComponent: boolean;
+	// Pi builds these only when the terminal can show images.
+	imageComponents?: Component[];
 };
 type Message = { content: { type: string; thinking?: string }[] };
 type Assistant = {
@@ -29,10 +34,10 @@ type Tui = {
 	children: Component[];
 	mode?: string;
 	requestRender(): void;
-	handleViewportInput?(data: string): unknown;
 };
 
 const baseRender = Container.prototype.render;
+const baseHandleMouse = Container.prototype.handleMouse;
 const WIDGET = "tool-rows";
 // The first argument of these names is the best summary. Other tools show their first string argument.
 const SUMMARY_KEYS = ["path", "file_path", "command", "url", "query", "pattern", "title", "action"];
@@ -54,17 +59,87 @@ function setHover(tui: Tui, row?: Row): void {
 	tui.requestRender();
 }
 
+/** Arguments come from the model. Keep their control characters, such as escape sequences, out of the terminal. */
+const oneLine = (text: string) => text.replace(/[\s\x00-\x1f\x7f-\x9f]+/g, " ").trim();
+
+function shortPath(state: Call, path: string): string {
+	if (!isAbsolute(path)) return path;
+	const inside = relative(state.cwd, path);
+	return inside && !inside.startsWith("..") && !isAbsolute(inside) ? inside.replaceAll("\\", "/") : path;
+}
+
 function summary(state: Call): string {
 	const args = state.args && typeof state.args === "object" ? state.args as Record<string, unknown> : {};
+	// The patch text starts with its syntax. Its file names are the useful part.
+	if (state.toolName === "apply_patch" && typeof args.input === "string") {
+		const files: string[] = [];
+		for (const [, kind, path] of args.input.matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm)) {
+			const name = shortPath(state, oneLine(path!));
+			if (kind === "Move to" && files.length) files[files.length - 1] += ` → ${name}`;
+			else files.push(name);
+		}
+		return files.join(", ");
+	}
 	const key = SUMMARY_KEYS.find((name) => typeof args[name] === "string")
 		?? Object.keys(args).find((name) => typeof args[name] === "string");
 	if (!key) return "";
-	let text = (args[key] as string).replace(/\s+/g, " ").trim();
-	if ((key === "path" || key === "file_path") && isAbsolute(text)) {
-		const inside = relative(state.cwd, text);
-		if (inside && !inside.startsWith("..") && !isAbsolute(inside)) text = inside.replaceAll("\\", "/");
+	const text = oneLine(args[key] as string);
+	return key === "path" || key === "file_path" ? shortPath(state, text) : text;
+}
+
+/** One line for each part of a shell command, with its program names. The cache holds one result per call, because spinner frames redraw rows. */
+type CommandLine = { text: string; programs: [number, number][] };
+const MAX_COMMAND_LINES = 4;
+const commands = new WeakMap<Component, { command: string; lines: CommandLine[] }>();
+function bashLines(component: Component): CommandLine[] {
+	const state = call(component);
+	const args = state.args as { command?: unknown } | undefined;
+	const command = typeof args?.command === "string" ? args.command : "";
+	let cached = commands.get(component);
+	if (cached?.command !== command) {
+		// Keep tabs and new lines: the splitter needs them.
+		const texts = commandLines(command.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""), state.cwd);
+		const lines = texts.map((text) => ({ text, programs: programSpans(text) }));
+		if (lines.length > MAX_COMMAND_LINES) {
+			lines.splice(MAX_COMMAND_LINES - 1, Infinity, { text: `⋯ +${lines.length - MAX_COMMAND_LINES + 1} more`, programs: [] });
+		}
+		commands.set(component, cached = { command, lines });
 	}
-	return text;
+	return cached.lines;
+}
+
+/** Lines that a unified patch adds and removes, cached per edit result. */
+const patchCounts = new WeakMap<object, { added: number; removed: number }>();
+function countPatch(details: object, patch: string): { added: number; removed: number } {
+	let counts = patchCounts.get(details);
+	if (counts) return counts;
+	counts = { added: 0, removed: 0 };
+	let hunk = false;
+	for (const line of patch.split("\n")) {
+		if (line.startsWith("@@")) hunk = true;
+		else if (hunk && line[0] === "+") counts.added++;
+		else if (hunk && line[0] === "-") counts.removed++;
+	}
+	patchCounts.set(details, counts);
+	return counts;
+}
+
+/** Each edited file once, in order, with the lines that its finished edits added and removed. */
+function editedFiles(calls: Call[]): { path: string; added: number; removed: number }[] {
+	const files = new Map<string, { path: string; added: number; removed: number }>();
+	for (const state of calls) {
+		const path = summary(state);
+		if (!path) continue;
+		let file = files.get(path);
+		if (!file) files.set(path, file = { path, added: 0, removed: 0 });
+		// Pi's edit result holds a unified patch.
+		const details = state.result?.details as { patch?: unknown } | undefined;
+		if (!details || typeof details.patch !== "string") continue;
+		const { added, removed } = countPatch(details, details.patch);
+		file.added += added;
+		file.removed += removed;
+	}
+	return [...files.values()];
 }
 
 class Header implements Component {
@@ -74,22 +149,49 @@ class Header implements Component {
 		const { theme, row } = this;
 		const calls = row.calls.map(call);
 		let icon: string;
-		if (calls.some((state) => !state.result || state.isPartial)) {
+		if (calls.some((state) => state.executionStarted && (!state.result || state.isPartial))) {
 			spinning = true;
 			icon = theme.fg("accent", spinnerFrame(Date.now()));
+		} else if (calls.some((state) => !state.result)) {
+			icon = theme.fg("muted", "·");
 		} else {
 			icon = calls.some((state) => state.result!.isError) ? theme.fg("error", "✗") : theme.fg("success", "✓");
 		}
-		const targets = calls.map(summary).filter(Boolean).join(", ");
-		let label = theme.fg("toolTitle", theme.bold(calls[0]!.toolName)) + (targets ? ` ${theme.fg("muted", targets)}` : "");
-		if (hovered === row) label = theme.underline(label);
-		const line = truncateToWidth(`${" ".repeat(calls[0]!.outputPad ?? 1)}${icon} ${label}`, width);
-		return row.blank ? ["", line] : [line];
+		const name = calls[0]!.toolName;
+		const muted = (text: string) => text && theme.fg("muted", text);
+		let texts: string[];
+		if (name === "bash") {
+			texts = bashLines(row.calls[0]!).map(({ text, programs }) => {
+				let styled = "";
+				let from = 0;
+				for (const [start, end] of programs) {
+					styled += muted(text.slice(from, start)) + theme.fg("accent", text.slice(start, end));
+					from = end;
+				}
+				return styled + muted(text.slice(from));
+			});
+		} else if (name === "edit") {
+			texts = [editedFiles(calls).map(({ path, added, removed }) => muted(path)
+				+ (added ? ` ${theme.fg("toolDiffAdded", `+${added}`)}` : "")
+				+ (removed ? ` ${theme.fg("toolDiffRemoved", `-${removed}`)}` : "")).join(muted(", "))];
+		} else {
+			texts = [muted(calls.map(summary).filter(Boolean).join(", "))];
+		}
+		const pad = " ".repeat(calls[0]!.outputPad ?? 1);
+		// Later command lines start under the first one.
+		const indent = " ".repeat(pad.length + name.length + 3);
+		const lines = (texts.length ? texts : [""]).map((text, index) => {
+			let label = text;
+			if (index === 0) label = theme.fg("toolTitle", theme.bold(name)) + (text ? ` ${label}` : "");
+			if (hovered === row) label = theme.underline(label);
+			return truncateToWidth(index === 0 ? `${pad}${icon} ${label}` : indent + label, width);
+		});
+		return row.blank ? ["", ...lines] : lines;
 	}
 
 	handleMouse(event: TuiMouseEvent) {
 		const { tui, row } = this;
-		const hit = event.y === (row.blank ? 1 : 0);
+		const hit = event.y >= (row.blank ? 1 : 0);
 		if (event.type === "move") {
 			hoverSeen = true;
 			setHover(tui, hit ? row : undefined);
@@ -107,19 +209,74 @@ class Header implements Component {
 	invalidate() {}
 }
 
+/** Pi's standard rendering of the calls, under the row: no blank line first, indented to the tool name. */
+class Body implements Component {
+	private box = new Container();
+	private skipped = 0;
+
+	constructor(private row: Row) {}
+
+	private get indent(): number {
+		return (call(this.row.calls[0]!).outputPad ?? 1) + 2;
+	}
+
+	render(width: number): string[] {
+		const indent = this.indent;
+		this.box.children = this.row.calls;
+		const lines = this.box.render(Math.max(1, width - indent)) as string[];
+		this.skipped = lines[0]?.trim() === "" ? 1 : 0;
+		return lines.slice(this.skipped).map((line) => " ".repeat(indent) + line);
+	}
+
+	handleMouse(event: TuiMouseEvent) {
+		const indent = this.indent;
+		if (event.x < indent) return undefined;
+		return this.box.handleMouse({
+			...event, x: event.x - indent, width: Math.max(1, event.width - indent),
+			y: event.y + this.skipped, height: event.height + this.skipped,
+		});
+	}
+
+	invalidate() {}
+}
+
+/** The images of a closed row's results, where the open body would show them. */
+class Images implements Component {
+	constructor(private row: Row) {}
+
+	get components(): Component[] {
+		return this.row.calls.flatMap((component) => call(component).imageComponents ?? []);
+	}
+
+	render(width: number): string[] {
+		const indent = (call(this.row.calls[0]!).outputPad ?? 1) + 2;
+		return this.components.flatMap((image) => image.render(Math.max(1, width - indent)).map((line) => " ".repeat(indent) + line));
+	}
+
+	invalidate() {}
+}
+
 class Row extends Container {
 	open = false;
 	blank = false;
 	calls: Component[] = [];
 	private header: Header;
+	private body: Body;
+	readonly images = new Images(this);
 
 	constructor(tui: Tui, theme: Theme) {
 		super();
 		this.header = new Header(tui, theme, this);
+		this.body = new Body(this);
+	}
+
+	/** One line that the next row can stack under. */
+	get compact(): boolean {
+		return !this.open && this.images.components.length === 0;
 	}
 
 	render(width: number): string[] {
-		this.children = this.open ? [this.header, ...this.calls] : [this.header];
+		this.children = this.open ? [this.header, this.body] : [this.header, this.images];
 		return super.render(width) as string[];
 	}
 }
@@ -146,6 +303,8 @@ function collapseThinking(component: Assistant): void {
 		const runIndex = run++;
 		if (done.has(runIndex) || (end === content.length && component.isStreaming)) continue;
 		done.add(runIndex);
+		// A run that the user opened or closed already has an override. Leave it.
+		if (component.thinkingVisibilityOverrides.has(runIndex)) continue;
 		component.thinkingVisibilityOverrides.set(runIndex, true);
 		changed = true;
 	}
@@ -153,13 +312,19 @@ function collapseThinking(component: Assistant): void {
 }
 
 function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] {
-	if (tui.mode !== "fullscreen") return baseRender.call(chat, width) as string[];
+	if (tui.mode !== "fullscreen") {
+		spinning = false;
+		ticker(tui);
+		return baseRender.call(chat, width) as string[];
+	}
 	const children: Component[] = [];
 	const parts = new Map<Component, string[]>();
 	let row: Row | undefined;
 	for (const child of chat.children) {
 		if (child instanceof ToolExecutionComponent && !call(child).hideComponent) {
-			if (row && call(row.calls[0]!).toolName === call(child).toolName) {
+			// Each shell command shows its own lines and status, so bash calls do not group.
+			const name = call(child).toolName;
+			if (row && name !== "bash" && call(row.calls[0]!).toolName === name) {
 				row.calls.push(child);
 				continue;
 			}
@@ -182,11 +347,11 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 		let lines = parts.get(child);
 		if (!lines) {
 			const current = child as Row;
-			// Closed rows stack without blank lines. Other content and open rows get one blank line before a row.
+			// One-line rows stack without blank lines. After other content, open rows and images, a row gets one blank line.
 			current.blank = !afterRow;
 			lines = current.render(width);
 		}
-		if (lines.length > 0) afterRow = child instanceof Row && !child.open;
+		if (lines.length > 0) afterRow = child instanceof Row && child.compact;
 		return lines;
 	});
 	ticker(tui);
@@ -223,25 +388,17 @@ export default function toolRows(pi: ExtensionAPI) {
 			const chat = findChat(host);
 			if (chat) {
 				chat.render = (width) => renderChat(host, theme, chat, width);
-				const originalInput = host.handleViewportInput;
-				const inputDescriptor = Object.getOwnPropertyDescriptor(host, "handleViewportInput");
-				// Pi sends no leave event. Clear hover outside the row, on scroll, and on focus loss.
-				function handleViewportInput(this: Tui, data: string): unknown {
+				// Pi sends no leave event. Clear hover when the mouse moves or scrolls anywhere else in the chat.
+				chat.handleMouse = (event) => {
 					hoverSeen = false;
-					try {
-						return originalInput!.call(this, data);
-					} finally {
-						if (!hoverSeen) setHover(host);
-					}
-				}
-				if (typeof originalInput === "function") host.handleViewportInput = handleViewportInput;
+					const result = baseHandleMouse.call(chat, event);
+					if (!hoverSeen) setHover(host);
+					return result;
+				};
 				restore = () => {
 					setHover(host);
-					if (host.handleViewportInput === handleViewportInput) {
-						if (inputDescriptor) Object.defineProperty(host, "handleViewportInput", inputDescriptor);
-						else delete host.handleViewportInput;
-					}
 					delete (chat as { render?: unknown }).render;
+					delete (chat as { handleMouse?: unknown }).handleMouse;
 					spinning = false;
 					ticker(host);
 					rows = new WeakMap();

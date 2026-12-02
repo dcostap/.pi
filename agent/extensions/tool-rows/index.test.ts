@@ -36,7 +36,7 @@ function setup(mode = "fullscreen") {
 		},
 	});
 	cleanups.push(() => handlers.session_shutdown!());
-	return { chat, tui };
+	return { chat, tui, handlers };
 }
 
 function user(chat: Container, text: string) {
@@ -72,7 +72,7 @@ test("groups consecutive calls to the same tool into one row", () => {
 	tool(chat, tui, "read", { path: "C:/repo/src/b.ts" }, ok);
 	assistant(chat, [{ type: "toolCall", id: "2", name: "read", arguments: {} }]);
 	tool(chat, tui, "read", { path: "D:/other/c.ts" }, ok);
-	tool(chat, tui, "bash", { command: "npm test\n  --watch" }, ok);
+	tool(chat, tui, "bash", { command: "npm   test" }, ok);
 	assistant(chat, [{ type: "text", text: "Done reading" }]);
 	tool(chat, tui, "bash", { command: "ls" }, ok);
 	tool(chat, tui, "custom", { count: 2, name: "first string" }, ok);
@@ -82,7 +82,7 @@ test("groups consecutive calls to the same tool into one row", () => {
 	expect(rendered.slice(-9)).toEqual([
 		"",
 		" ✓ read a.ts, src/b.ts, D:/other/c.ts",
-		" ✓ bash npm test --watch",
+		" ✓ bash npm test",
 		"",
 		" Done reading",
 		"",
@@ -91,6 +91,48 @@ test("groups consecutive calls to the same tool into one row", () => {
 		" ✓ empty",
 	]);
 	expect(rendered.join("\n")).not.toContain("output of");
+});
+
+test("bash rows show one line for each command part and do not group", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "bash", { command: "cd C:/repo && rg -n x src | head -5; git status" }, ok);
+	tool(chat, tui, "bash", { command: "a; b; c; d; e" }, ok);
+	expect(lines(chat)).toEqual([
+		"",
+		" ✓ bash rg -n x src | head -5",
+		"        git status",
+		" ✓ bash a",
+		"        b",
+		"        c",
+		"        ⋯ +2 more",
+	]);
+	// Each line of the row opens it.
+	click(chat, 2);
+	expect(lines(chat).join("\n")).toContain("output of bash");
+});
+
+test("edit rows show each file once with its added and removed lines", () => {
+	const { chat, tui } = setup();
+	const patch = (body: string) => ({ diff: "", patch: `--- a.ts\n+++ a.ts\n@@ -1,3 +1,3 @@\n${body}`, firstChangedLine: 1 });
+	const edit = (path: string, details?: object, isError = false) => {
+		const component = tool(chat, tui, "edit", { path, edits: [] });
+		component.updateResult({ content: [{ type: "text", text: "done" }], details, isError } as never);
+	};
+	edit("a.ts", patch(" keep\n-old\n+new\n+++plus\n"));
+	edit("b.ts", patch("-gone\n"));
+	edit("a.ts", patch("+more\n"));
+	edit("c.ts", undefined, true);
+	expect(lines(chat)).toEqual(["", " ✗ edit a.ts +3 -1, b.ts -1, c.ts"]);
+});
+
+test("apply_patch rows show the patched files", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "apply_patch", {
+		input: "*** Begin Patch\r\n*** Update File: src/a.ts\r\n@@\n-x\n+y\n*** Add File: C:/repo/b.ts\n+z\n*** Delete File: c.ts\n"
+			+ "*** Update File: d.ts\n*** Move to: e.ts\n*** End Patch",
+	}, ok);
+	tool(chat, tui, "apply_patch", { input: "*** Begin Patch\n" }, ok);
+	expect(lines(chat)).toEqual(["", " ✓ apply_patch src/a.ts, b.ts, c.ts, d.ts → e.ts"]);
 });
 
 test("a click on a row shows the standard rendering and a second click hides it", () => {
@@ -103,6 +145,8 @@ test("a click on a row shows the standard rendering and a second click hides it"
 	click(chat, 1);
 	const open = lines(chat);
 	expect(open[1]).toBe(" ✓ read a.ts, b.ts");
+	// The first call's box starts on the next line, indented to the tool name.
+	expect(chat.render(60)[2]).toMatch(/^   \x1b\[/);
 	expect(open.filter((line) => line.includes("output of read"))).toHaveLength(2);
 	// The row after an open row gets a blank line.
 	expect(open.slice(-2)).toEqual(["", " ✓ bash ls"]);
@@ -111,11 +155,26 @@ test("a click on a row shows the standard rendering and a second click hides it"
 	expect(lines(chat)).toEqual(["", " ✓ read a.ts, b.ts", " ✓ bash ls"]);
 });
 
+test("closed rows show the images of their results", () => {
+	const { chat, tui } = setup();
+	const image = tool(chat, tui, "read", { path: "a.png" }, ok);
+	// Pi builds image components only when the terminal can show images.
+	(image as unknown as { imageComponents: unknown[] }).imageComponents = [{ render: () => ["", "<image>"], invalidate() {} }];
+	tool(chat, tui, "bash", { command: "ls" }, ok);
+	expect(lines(chat)).toEqual(["", " ✓ read a.png", "", "   <image>", "", " ✓ bash ls"]);
+	click(chat, 1);
+	expect(lines(chat)).not.toContain("   <image>");
+});
+
 test("rows show a spinner while a call runs and a cross after an error", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "read", { path: "a.ts" }, ok);
 	tool(chat, tui, "read", { path: "b.ts" }, { isError: true });
 	const running = tool(chat, tui, "bash", { command: "sleep 9" });
+	// A call that has not started, or a saved call without a result, does not spin.
+	expect(lines(chat)[2]).toBe(" · bash sleep 9");
+	expect(tui.renders).toBe(0);
+	running.markExecutionStarted();
 
 	const [, failed, active] = lines(chat);
 	expect(failed).toBe(" ✗ read a.ts, b.ts");
@@ -143,6 +202,44 @@ test("thinking shows while it streams and collapses once it ends", () => {
 	click(chat, 1);
 	rendered = lines(chat).join("\n");
 	expect(rendered).toContain("Deep thought");
+});
+
+test("thinking that the user opened while it streamed stays open", () => {
+	const { chat } = setup();
+	const message = assistant(chat, [{ type: "thinking", thinking: "Deep thought" }], true);
+	(message as unknown as { thinkingVisibilityOverrides: Map<number, boolean> }).thinkingVisibilityOverrides.set(0, false);
+	message.updateContent({
+		role: "assistant", stopReason: "toolUse",
+		content: [{ type: "thinking", thinking: "Deep thought" }, { type: "text", text: "Answer" }],
+	} as never, false);
+	expect(lines(chat).join("\n")).toContain("Deep thought");
+});
+
+test("hover underlines a row until the mouse moves elsewhere, and shutdown removes the mouse wrapper", () => {
+	const { chat, tui, handlers } = setup();
+	user(chat, "look");
+	tool(chat, tui, "read", { path: "a.ts" }, ok);
+	const row = lines(chat).indexOf(" ✓ read a.ts");
+	const move = (y: number) => chat.handleMouse({
+		type: "move", button: "none", x: 2, y, screenX: 2, screenY: y, width: 60, height: 999, shift: false, alt: false, ctrl: false,
+	} as never);
+	move(row);
+	expect(chat.render(60)[row]).toContain("\x1b[4m");
+	move(0);
+	expect(chat.render(60)[row]).not.toContain("\x1b[4m");
+	expect(Object.hasOwn(chat, "handleMouse")).toBe(true);
+	handlers.session_shutdown!();
+	expect(Object.hasOwn(chat, "handleMouse")).toBe(false);
+	expect(Object.hasOwn(chat, "render")).toBe(false);
+});
+
+test("summaries keep control characters out of the terminal", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "custom", { name: "a\x1b[2Jb" }, ok);
+	tool(chat, tui, "bash", { command: "echo \x1b]0;x\x07hi" }, ok);
+	const raw = chat.render(60).join("\n");
+	expect(raw).not.toContain("\x1b[2J");
+	expect(raw).not.toContain("\x1b]0;");
 });
 
 test("outside fullscreen mode Pi renders tool calls and thinking as usual", () => {
