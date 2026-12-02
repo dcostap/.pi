@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Council · Terrain trial</title>
+<style>
+:root{color-scheme:dark;font:16px/1.6 system-ui,sans-serif;background:#191d20;color:#e6e7e1;--mono:ui-monospace,Consolas,monospace;--line:#393f40;--muted:#a3aaa6}
+*{box-sizing:border-box}body{margin:0}button{font:inherit;color:inherit;cursor:pointer}button:focus-visible,article:focus-visible{outline:2px solid #c1daaa;outline-offset:3px}main{max-width:900px;margin:9vh auto;padding:24px}main h1{font-size:22px}.eyebrow,.meta,.id{font:12px var(--mono);color:var(--muted)}#footer{position:fixed;bottom:2vh;left:4vw;width:92vw;text-align:left;background:#23292a;border:1px solid var(--line);border-radius:8px;padding:12px 18px;font:14px/1.7 var(--mono)}#footer span{display:inline-block;margin-right:20px}
+dialog{width:min(750px,calc(100vw - 28px));height:min(820px,91dvh);max-height:91dvh;padding:0;background:#222727;color:#e6e7e1;border:1px solid #535a56;border-radius:12px;box-shadow:0 20px 70px #0006}dialog[open]{display:flex;flex-direction:column}dialog::backdrop{background:#121615b8}header{display:flex;align-items:center;justify-content:space-between;gap:12px;padding:16px clamp(18px,4vw,36px);border-bottom:1px solid var(--line)}h2{font-size:19px;line-height:1.35;margin:3px 0 0;font-weight:600}#close{background:transparent;border:0;color:var(--muted);font:24px var(--mono);padding:3px 8px}#feed{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;padding:0 clamp(18px,4vw,36px);flex:1;min-height:0;overflow-anchor:none}article{padding:21px 0 23px;border-bottom:1px solid var(--line);scroll-margin-top:12px}article:last-child{border:0}.author{font:600 14px var(--mono)}.id{margin-left:10px}p{margin:9px 0 0;max-width:65ch;text-wrap:pretty}.quote{display:block;width:100%;margin:12px 0;padding:5px 12px;border:0;border-left:2px solid var(--tint);background:#ffffff04;text-align:left;font-size:14px;color:#c0c6c1}.quote:hover{background:#ffffff0b}.quote b{display:block;font:12px/1.6 var(--mono);color:var(--tint)}.jumped{animation:mark 1.4s ease-out}@keyframes mark{from{background:#b4cf8d24}to{background:transparent}}#unread{position:absolute;bottom:12px;left:50%;transform:translateX(-50%);background:#deedc9;color:#243021;border:0;border-radius:20px;padding:5px 14px;font-size:13px;font-weight:600;box-shadow:0 3px 14px #0005}#unread[hidden]{display:none}@media(prefers-reduced-motion:reduce){.jumped{animation:none}}
+</style>
+<main><div class="eyebrow">Pi · Demo session</div><h1>Terrain deformation on varied ground</h1><p>What should we build next to test how the car responds to mud?</p></main>
+<button id="footer" aria-haspopup="dialog"><strong>Council · Terrain trial</strong><br><span>snappy-deer · listening</span><span>fair-elk · read src/sim.odin</span><span>zesty-hippo · listening</span><span>solid-raven · listening</span></button>
+<dialog aria-labelledby="title"><header><div><div class="meta" id="count"></div><h2 id="title">Terrain deformation on varied ground</h2></div><button id="close" aria-label="Close conversation">×</button></header><div id="feed" tabindex="0" aria-label="Council conversation"></div><button id="unread" hidden></button></dialog>
+<script>
+// Illustrative discussion. The quote always comes from the actual parent post.
+const authors={'snappy-deer':'#aed6ac','fair-elk':'#e6bb8f','zesty-hippo':'#9ecde0','solid-raven':'#c6b8eb','Pi':'#e2dfb6'};
+const posts=[
+ ['snappy-deer',0,'Build one driveable muddy crossing on a prepared map.','Give the car a firm bypass and a shallow-to-deep mud line. On the way back, let the driver cross their old track.'],
+ ['fair-elk',0,'Build one cambered trail crossing, not another mud solver.','I would start in the editor so the geometry is easy to tune. Drive it twice, then cross the bank at an angle.'],
+ ['zesty-hippo',0,'Put a single bounded mud crossing in the editor’s Drive mode.','Enter from firm ground and cross shallow mud into one deeper hollow. The player should feel why the paths differ.'],
+ ['solid-raven',0,'Make one low-speed crossing in free play worth driving twice.','Start with a firm approach, a shallow shoulder beside a deeper lane, and a way to turn back. Use the existing tyre response before introducing a second solver.'],
+ ['fair-elk',4,'Correction to my opening: you’re right about spin transfer.','I’d test the crossing in free play before adding an editor fixture. There’s still a separate question: does the bank we draw match the surface the tyre touches?'],
+ ['snappy-deer',4,'Keep a firm control lane beside the disturbed lane.','If both feel the same on the return trip, we haven’t demonstrated terrain deformation.'],
+ ['Pi',5,'What would that mismatch look like from the driver’s seat?'],
+ ['fair-elk',7,'The bank looks passable, but the tyre catches in midair. That’s a reason to check the surface height, not to change the mud model.']
+];
+const $=id=>document.getElementById(id), dialog=document.querySelector('dialog'),feed=$('feed');let shown=0,unread=0;
+function bottom(){return feed.scrollHeight-feed.clientHeight-feed.scrollTop<4}
+function badge(){ $('unread').hidden=!unread; $('unread').textContent=`${unread} new ${unread===1?'post':'posts'} ↓`; }
+function jump(id){const p=$('p'+id);p.focus({preventScroll:true});p.scrollIntoView({block:'start'});p.classList.remove('jumped');void p.offsetWidth;p.classList.add('jumped');}
+function append(){if(shown===posts.length)return;const pinned=dialog.open&&bottom(),[author,parent,...body]=posts[shown],id=++shown,p=document.createElement('article');p.id='p'+id;p.tabIndex=-1;
+ p.innerHTML=`<div><span class="author" style="color:${authors[author]}">${author}</span><span class="id">#${id}</span></div>`;
+ if(parent){const [who,,excerpt]=posts[parent-1],q=document.createElement('button');q.className='quote';q.style.setProperty('--tint',authors[who]);q.innerHTML=`<b>↳ ${who} · #${parent}</b>“${excerpt}”`;q.onclick=()=>jump(parent);p.append(q)}
+ for(const s of body){const t=document.createElement('p');t.textContent=s;p.append(t)}feed.append(p);$('count').textContent=`Council · ${shown} posts`;if(pinned)feed.scrollTop=feed.scrollHeight;else unread++;badge()}
+$('footer').onclick=()=>dialog.showModal();$('close').onclick=()=>dialog.close();dialog.addEventListener('close',()=>$('footer').focus());$('unread').onclick=()=>{feed.scrollTop=feed.scrollHeight;unread=0;badge();feed.focus()};feed.onscroll=()=>{if(bottom()){unread=0;badge()}};
+for(let i=0;i<5;i++)append();dialog.showModal();feed.scrollTop=feed.scrollHeight;unread=0;badge();for(const t of [9000,17000,25000])setTimeout(append,t);
+</script></html>

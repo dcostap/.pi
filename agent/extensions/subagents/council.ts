@@ -109,13 +109,7 @@ export function installCouncil(pi: ExtensionAPI, host: Host) {
     const viewed = room;
     inspecting = true;
     try {
-      await inspectCouncil(
-        ctx,
-        viewed,
-        (seat) => (viewed === room ? roster(seat) : { state: "closed", tool: "" }),
-        getMarkdownTheme,
-        id,
-      );
+      await inspectCouncil(ctx, viewed, getMarkdownTheme, id);
     } finally {
       inspecting = false;
     }

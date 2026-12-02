@@ -23,11 +23,11 @@ test("footer opens the clicked seat and does not show unpublished opening text",
   widget.handleMouse({ type: "click", button: "left", y: 2 } as any);
   expect(seat).toBe("Bo");
 });
-test("popup follows replies, keeps the selected thread on arrival, and returns to live", async () => {
+test("popup jumps from a quoted reply, holds the reader's place, and follows new posts on request", async () => {
   const r = room();
   r.post("Ada", "One");
   r.post("Bo", "Two");
-  r.post("Ada", "Answer", 2);
+  r.post("Ada", "Answer", 1);
   let view: any;
   let dismissed = false;
   await inspectCouncil(
@@ -51,18 +51,20 @@ test("popup follows replies, keeps the selected thread on arrival, and returns t
       },
     } as any,
     r,
-    roster,
     markdown,
   );
-  expect(view.render(80).join("\n")).toContain("◆ Ada  #3");
-  view.handleInput("\x1b[D");
-  view.render(80);
-  view.handleInput("\t");
+  const first = view.render(80) as string[];
+  const quote = first.findIndex((line) => line.includes("↳ Ada · #1"));
+  expect(quote).toBeGreaterThan(0);
+  expect(first[quote + 1]).toContain("│ One");
+  expect(view.handleMouse({ type: "click", button: "left", y: quote })).toEqual({ handled: true });
+  const before = view.render(80);
+  expect(before[3]).toContain("Ada  #1");
   r.post("chair", "Separate topic");
-  const filtered = view.render(80).join("\n");
-  expect(filtered).toContain("Thread #2 · 1 new");
-  expect(filtered).not.toContain("Separate topic");
-  view.handleInput("\x1b[F");
+  const paused = view.render(80);
+  expect(paused.slice(3, -1)).toEqual(before.slice(3, -1));
+  expect(paused.at(-1)).toContain("1 new post");
+  view.handleMouse({ type: "click", button: "left", y: paused.length - 1 });
   expect(view.render(80).join("\n")).toContain("Separate topic");
   expect(view.render(18).every((s: string) => visibleWidth(s) <= 18)).toBe(true);
   view.handleInput("tui.select.cancel");

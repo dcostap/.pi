@@ -6,7 +6,7 @@ import {
   type MarkdownTheme,
   type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
-import { CouncilRoom, type Post } from "./council-room.ts";
+import { CouncilRoom } from "./council-room.ts";
 
 export type Roster = (id: string) => { state: string; tool: string };
 const flat = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
@@ -46,214 +46,127 @@ export function councilFooter(
 export async function inspectCouncil(
   ctx: ExtensionContext,
   room: CouncilRoom,
-  roster: Roster,
   markdownTheme: () => MarkdownTheme,
   member?: string,
 ) {
   if (ctx.mode !== "tui") return;
   await ctx.ui.custom<void>(
     (tui, theme, keys, done) => {
-      let selected = room.posts.findLast((p) => p.author === member)?.id ?? room.posts.length;
-      let live = !member,
-        thread = 0,
-        expanded = 0,
-        offset = 0,
-        jump = true,
-        seen = room.posts.length;
-      let visible: Post[] = [],
-        rows: number[] = [],
+      let target = room.posts.findLast((p) => p.author === member)?.id;
+      let live = !target,
+        seen = room.posts.length,
+        top = 0,
         page = 1,
-        total = 0;
-      let choices: Post[] = [],
-        choice = 0;
-      const cache = new Map<number, string[]>();
-      let cachedWidth = -1;
-      let layout = { key: "", lines: [] as string[], ids: [] as number[], anchor: 0 };
-      const select = (id: number) => {
-        selected = id;
-        expanded = 0;
-        jump = true;
-        live = false;
-        seen = room.posts.length;
-      };
+        cachedWidth = -1;
+      const lines: { text: string; id: number; link?: number }[] = [];
+      const starts: number[] = [];
+      const end = () => Math.max(0, lines.length - page);
       const scroll = (n: number) => {
-        offset = Math.max(0, Math.min(total - page, offset + n));
-        jump = false;
-        live = false;
+        if (!Number.isFinite(n)) return;
+        top = Math.min(end(), Math.max(0, top + Math.trunc(n)));
+        live = top === end();
+      };
+      const jump = (id?: number) => {
+        if (id !== undefined && starts[id - 1] !== undefined) {
+          top = Math.min(end(), starts[id - 1]!);
+          live = false;
+        }
       };
       return {
         invalidate() {
-          cache.clear();
-          layout.key = "";
+          cachedWidth = -1;
         },
         render(width: number) {
+          const w = Math.max(1, width - 6);
           if (width !== cachedWidth) {
-            cache.clear();
+            if (!live) target ??= lines[top]?.id;
+            starts.length = lines.length = 0;
             cachedWidth = width;
           }
-          if (live || (!selected && room.posts.length)) {
-            selected = room.posts.length;
-            seen = selected;
-          }
-          const layoutKey = `${width}/${room.posts.length}/${selected}/${thread}/${expanded}`;
-          if (layout.key !== layoutKey) {
-            const p = room.posts[selected - 1];
-            const path = new Set<number>();
-            for (let n = p; n; n = n.reply_to ? room.posts[n.reply_to - 1] : undefined)
-              path.add(n.id);
-            visible = thread ? room.posts.filter((x) => x.root === thread) : room.posts;
-            const lines: string[] = [],
-              ids: number[] = [];
-            let anchor = 0;
-            const first = p?.root ?? 0;
-            for (const x of visible) {
-              const current = x.id === selected,
-                linked = path.has(x.id);
-              if (current) anchor = lines.length;
-              const passing = !thread && x.id > first && x.id < selected;
-              const rail = theme.fg(
-                linked || passing ? "accent" : "dim",
-                current
-                  ? " ◆ "
-                  : linked
-                    ? x.id === first
-                      ? " ╭ "
-                      : " ├ "
-                    : passing
-                      ? " │ "
-                      : " · ",
-              );
-              const children = x.reply_to
-                ? `  ↳ #${x.reply_to} ${room.name(room.posts[x.reply_to - 1]!.author)}`
-                : "";
-              lines.push(
-                rail +
-                  ink(room, x.author, theme, `${room.name(x.author)}  #${x.id}`) +
-                  theme.fg("dim", children),
-              );
-              let body = cache.get(x.id);
-              if (!body) {
-                body = new Markdown(x.text, 0, 0, markdownTheme()).render(Math.max(1, width - 6));
-                cache.set(x.id, body);
-              }
-              const collapsed = expanded !== x.id && body.length > 6;
-              for (const line of collapsed ? body.slice(0, 4) : body)
-                lines.push(theme.fg(linked ? "accent" : "dim", " │ ") + line);
-              if (collapsed) lines.push(theme.fg("dim", `   … ${body.length - 4} lines · Enter`));
-              lines.push("");
-              while (ids.length < lines.length) ids.push(x.id);
-            }
-            layout = { key: layoutKey, lines, ids, anchor };
-          }
-          const { lines, ids, anchor } = layout;
-          page = Math.max(1, Math.floor(tui.terminal.rows * 0.85) - 5);
-          total = lines.length;
-          if (live) offset = total - page;
-          else if (jump && (anchor < offset || anchor >= offset + page)) offset = anchor;
-          offset = Math.max(0, Math.min(offset, total - page));
-          jump = false;
-          rows = ids.slice(offset, offset + page);
-          const body = lines.slice(offset, offset + page);
-          if (!total) body.push(theme.fg("dim", "   Waiting for independent openings…"));
-          while (body.length < page) body.push("");
-          if (choices.length) {
-            const start = Math.max(0, choice - page + 1);
-            return [
-              theme.fg("accent", `╭─ Replies to #${selected}`),
-              ...choices
-                .slice(start, start + page)
-                .map(
-                  (x, i) =>
-                    (start + i === choice ? " ◆ " : "   ") +
-                    ink(room, x.author, theme, `#${x.id} ${room.name(x.author)}  `) +
-                    flat(x.text),
+          // Posts never change after publication. Only lay out new posts on arrival.
+          for (let i = starts.length; i < room.posts.length; i++) {
+            const p = room.posts[i]!;
+            starts.push(lines.length);
+            const line = (text: string, link?: number) => lines.push({ text, link, id: p.id });
+            line(
+              ink(room, p.author, theme, flat(room.name(p.author))) + theme.fg("dim", `  #${p.id}`),
+            );
+            const parent = p.reply_to ? room.posts[p.reply_to - 1] : undefined;
+            if (parent) {
+              line(
+                ink(
+                  room,
+                  parent.author,
+                  theme,
+                  `  ↳ ${flat(room.name(parent.author))} · #${parent.id}`,
                 ),
-              theme.fg("dim", " ↑↓ select  Enter jump  Esc back"),
-            ].map((l) => truncateToWidth(l, width, "…", true));
+                parent.id,
+              );
+              const excerpt = parent.text.trim().split(/\n\s*\n/, 1)[0]!;
+              line(
+                theme.fg("muted", `  │ ${truncateToWidth(flat(excerpt), Math.max(1, w - 4))}`),
+                parent.id,
+              );
+            }
+            line("");
+            for (const text of new Markdown(p.text, 0, 0, markdownTheme()).render(w)) line(text);
+            line("");
+            line(theme.fg("dim", "─".repeat(w)));
+            line("");
           }
+          page = Math.max(1, Math.floor(tui.terminal.rows * 0.88) - 4);
+          if (target !== undefined) {
+            jump(target);
+            target = undefined;
+          }
+          if (live) {
+            top = end();
+            seen = room.posts.length;
+          } else top = Math.min(top, end());
+          const body = lines.slice(top, top + page).map((l) => l.text);
+          if (!lines.length) body.push(theme.fg("muted", "Waiting for independent openings…"));
+          while (body.length < page) body.push("");
+          const unread = room.posts.length - seen;
           return [
-            theme.fg("accent", `╭─ Council · ${flat(room.title)}`) +
-              theme.fg("muted", `   ${room.phase}`),
-            room.seats
-              .map(
-                (s) =>
-                  ink(room, s.id, theme, ` ${flat(s.name)}`) +
-                  theme.fg("dim", ` ${flat(s.absent ?? roster(s.id).state)}`),
-              )
-              .join("  "),
             theme.fg(
-              "dim",
-              ` ${thread ? `Thread #${thread}` : "Conversation"} · ${live ? "● live" : `${room.posts.length - seen} new`} ${room.reason ? `· ${flat(room.reason)}` : ""}`,
+              "muted",
+              `Council · ${room.posts.length} posts${room.phase === "closed" ? " · closed" : ""}`,
             ),
+            theme.fg("accent", flat(room.title)),
+            "",
             ...body,
-            theme.fg(
-              "dim",
-              " ↑↓ posts  ← parent  → reply  Tab thread  Enter expand  PgUp/Dn scroll  End live  Esc close",
-            ),
-            theme.fg("accent", "╰" + "─".repeat(Math.max(0, width - 2)) + "╯"),
-          ].map((l) => truncateToWidth(l, width, "…", true));
+            unread
+              ? theme.fg("accent", `↓ ${unread} new ${unread === 1 ? "post" : "posts"} · End`)
+              : theme.fg("dim", "↑↓ scroll   ← parent   End latest   Esc close"),
+          ].map((s) => truncateToWidth(`   ${s}`, width, "…", true));
         },
         handleInput(d: string) {
-          if (choices.length) {
-            if (keys.matches(d, "tui.select.confirm")) {
-              select(choices[choice]!.id);
-              choices = [];
-            } else if (keys.matches(d, "tui.select.cancel")) choices = [];
-            else if (keys.matches(d, "tui.select.up")) choice = Math.max(0, choice - 1);
-            else if (keys.matches(d, "tui.select.down"))
-              choice = Math.min(choices.length - 1, choice + 1);
-            tui.requestRender();
-            return;
-          }
-          const p = room.posts[selected - 1],
-            i = visible.findIndex((x) => x.id === selected);
           if (keys.matches(d, "tui.select.cancel")) return done();
-          if (matchesKey(d, "end")) {
-            live = true;
-            thread = expanded = 0;
+          if (matchesKey(d, "end")) live = true;
+          else if (matchesKey(d, "home")) {
+            top = 0;
+            live = false;
           } else if (matchesKey(d, "pageUp")) scroll(-page);
           else if (matchesKey(d, "pageDown")) scroll(page);
-          else if (p) {
-            if (matchesKey(d, "tab")) {
-              thread = thread ? 0 : p.root;
-              select(p.id);
-            } else if (keys.matches(d, "tui.select.confirm")) {
-              live = false;
-              expanded = expanded === selected ? 0 : selected;
-              jump = true;
-            } else if (matchesKey(d, "left") && p.reply_to) select(p.reply_to);
-            else if (matchesKey(d, "right")) {
-              const replies = visible.filter((x) => x.reply_to === selected);
-              if (replies.length === 1) select(replies[0]!.id);
-              else if (replies.length) {
-                choices = replies;
-                choice = 0;
-                live = false;
-              }
-            } else if (keys.matches(d, "tui.select.up")) select(visible[Math.max(0, i - 1)]!.id);
-            else if (keys.matches(d, "tui.select.down"))
-              select(visible[Math.min(visible.length - 1, i + 1)]!.id);
-          }
+          else if (keys.matches(d, "tui.select.up")) scroll(-1);
+          else if (keys.matches(d, "tui.select.down")) scroll(1);
+          else if (matchesKey(d, "left")) jump(room.posts[(lines[top]?.id ?? 0) - 1]?.reply_to);
+          else return;
           tui.requestRender();
         },
         handleMouse(e: TuiMouseEvent) {
-          if (choices.length) {
-            const target = choices[Math.max(0, choice - page + 1) + e.y - 1];
-            if (e.type !== "click" || e.button !== "left" || e.y < 1 || !target) return;
-            select(target.id);
-            choices = [];
-            tui.requestRender();
-            return { handled: true };
-          }
-          if (e.type === "wheel") scroll(e.wheelDelta || 0);
-          else if (e.type === "click" && e.button === "left" && rows[e.y - 3])
-            select(rows[e.y - 3]!);
-          else return;
+          if (e.type === "wheel") scroll(e.wheelDelta ?? 0);
+          else if (e.type === "click" && e.button === "left") {
+            if (e.y === page + 3 && room.posts.length > seen) live = true;
+            else if (e.y >= 3 && e.y < page + 3 && lines[top + e.y - 3]?.link)
+              jump(lines[top + e.y - 3]!.link);
+            else return;
+          } else return;
           tui.requestRender();
           return { handled: true };
         },
       };
     },
-    { overlay: true, overlayOptions: { width: "94%", anchor: "center" } },
+    { overlay: true, overlayOptions: { width: 82, margin: 1, anchor: "center" } },
   );
 }
