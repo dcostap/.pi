@@ -27,6 +27,8 @@ import {
 import { StringEnum, type Model } from "@earendil-works/pi-ai";
 import { Box, Container, Markdown, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
+import { installCouncil, installCouncilMember, COUNCIL_RULES } from './council.ts';
+import { agentName } from './agent-name.ts';
 import { buildConversationTranscript } from "../_shared/conversation-transcript.ts";
 import { withPreservedAnsiBackground } from "../_shared/ansi-background.ts";
 import { cacheHitRate, formatCacheHitRate, type CompletionSnapshot } from "./completion.ts";
@@ -276,6 +278,8 @@ type SerializedAgent = {
 };
 
 type AgentRecord = SerializedAgent & {
+	council?: boolean;
+	lastTool?: string;
 	state: AgentRuntimeState;
 	lastOutcome: RunOutcome;
 	currentRunId?: string;
@@ -326,6 +330,7 @@ type PreparedAgent = {
 };
 
 type ManagerEvent =
+	| { kind: 'council_post'; id: string; text: string; reply_to?: number }
 	| { kind: "changed"; id: string }
 	| { kind: "settled"; id: string }
 	| { kind: "parent_update" };
@@ -734,6 +739,7 @@ class RpcClient {
 					[MANAGED_CHILD_ENV]: "1",
 					...(this.hierarchyRegistryDir ? { [HIERARCHY_REGISTRY_ENV]: this.hierarchyRegistryDir } : {}),
 					[CURRENT_AGENT_ENV]: this.record.id,
+					PI_COUNCIL_MEMBER: this.record.council ? '1' : '',
 					...(this.record.midTaskReportsEnabled ? { [MID_TASK_REPORTS_ENV]: "1" } : {}),
 					PI_SUBAGENT_SANDBOX: this.record.sandboxDir,
 				[PROMPT_CACHE_ENV]: this.record.promptCacheKey ?? this.record.sessionFile,
@@ -1223,7 +1229,7 @@ class SubagentManager {
 			this.maybeCompleteNotification();
 			return;
 		}
-		if (!suppressIndividual) {
+		if (!suppressIndividual && !record.council) {
 			this.enqueueParentUpdate({ kind: "completion", createdAt: completion.settledAt, completion });
 		}
 	}
@@ -1388,12 +1394,16 @@ class SubagentManager {
 			return true;
 		}
 		if (event.type === "tool_execution_start") {
-			const description = compactToolActivity(event.toolName, event.args);
+			const description = record.council && event.toolName === 'council_post' ? 'council_post' : compactToolActivity(event.toolName, event.args);
+			if (record.council) record.lastTool = description;
 			record.activeTools.set(event.toolCallId, { name: event.toolName, description, startedAt: now });
 			addActivity(record, description, now);
 			return true;
 		}
 		if (event.type === "tool_execution_end") {
+			if (record.council && event.toolName === 'council_post' && !event.isError && typeof event.result?.details?.text === 'string') {
+				this.emit({ kind: 'council_post', id: record.id, text: event.result.details.text, reply_to: event.result.details.reply_to });
+			}
 			const active = record.activeTools.get(event.toolCallId);
 			record.activeTools.delete(event.toolCallId);
 			if (active) addActivity(record, `${active.name} ${event.isError ? "failed" : "finished"}`, now);
@@ -1505,12 +1515,12 @@ async function prepareAgent(
 	role: SubagentRole | undefined,
 	sharedPrompt?: string,
 	batchId?: string,
+	id = `sa-${randomUUID().slice(0, 8)}`,
 ): Promise<PreparedAgent> {
 	const model = exactModel(ctx, spec.model);
 	validateThinking(model, spec.thinking);
 	const contextMode = spec.context ?? "fresh";
 	const childCwd = spec.cwd ?? ctx.cwd;
-	const id = `sa-${randomUUID().slice(0, 8)}`;
 	const sandboxDir = path.join(tmpdir(), "pi-subagents", id);
 	let sessionFile: string | undefined;
 	let systemPromptPath: string | undefined;
@@ -2989,7 +2999,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 
 	const refreshWidget = () => {
 		if (!latestCtx || latestCtx.mode !== "tui" || shuttingDown) return;
-		const nextRecords = mergedById(manager?.list() ?? [], hierarchyRecords);
+		const nextRecords = mergedById(manager?.list() ?? [], hierarchyRecords).filter(r => !r.council);
 		const nextBatches = mergedById(manager?.listBatches() ?? [], hierarchyBatches);
 		const nextPendingCompletions = manager?.pendingCompletionCount() ?? 0;
 		const nextFingerprint = widgetFingerprint(nextRecords, nextBatches, nextPendingCompletions);
@@ -3143,6 +3153,29 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 		scheduleHierarchyPublish();
 		return manager;
 	};
+
+	if (currentAgentId && process.env.PI_COUNCIL_MEMBER === '1') installCouncilMember(pi);
+	if (!currentAgentId) installCouncil(pi, {
+		async launch(ctx, brief, members, signal) {
+			const prepared: PreparedAgent[] = [];
+			try {
+				for (const member of members) {
+					signal?.throwIfAborted();
+					const id = `sa-${randomUUID().slice(0, 8)}`;
+					const item = await prepareAgent({ title: agentName(id), task: brief, model: member.model, thinking: member.thinking, system_prompt: COUNCIL_RULES }, ctx, undefined, undefined, undefined, id);
+					item.record.council = true;
+					item.prompt = `You are ${item.record.title}. Investigate the following brief independently, then submit your opening with council_post.\n\n${brief}`;
+					prepared.push(item);
+				}
+				signal?.throwIfAborted();
+				return ensureManager(ctx).addMany(prepared).map(r => ({ id: r.id, name: r.title, cursor: 0 }));
+			} catch (error) { await cleanupPreparedAgents(prepared); throw error; }
+		},
+		record: id => manager!.get(id),
+		subscribe: (ctx, callback) => ensureManager(ctx).subscribe(callback),
+		send: (id, message) => manager!.send(id, message),
+		stop: ids => manager!.stop(ids),
+	});
 
 	// Re-check after each run so updates that arrived near its final turn are
 	// not stranded before the next idle delivery opportunity.
