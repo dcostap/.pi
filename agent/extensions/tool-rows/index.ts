@@ -34,10 +34,12 @@ type Tui = {
 	children: Component[];
 	mode?: string;
 	requestRender(): void;
+	handleViewportInput?(data: string): unknown;
 };
 
 const baseRender = Container.prototype.render;
-const baseHandleMouse = Container.prototype.handleMouse;
+// SGR and X10 mouse reports, and focus loss.
+const MOUSE_INPUT = /^\x1b\[(?:<|M|O$)/;
 const WIDGET = "tool-rows";
 // The first argument of these names is the best summary. Other tools show their first string argument.
 const SUMMARY_KEYS = ["path", "file_path", "command", "url", "query", "pattern", "title", "action"];
@@ -386,19 +388,24 @@ export default function toolRows(pi: ExtensionAPI) {
 		ctx.ui.setWidget(WIDGET, (tui, theme) => {
 			const host = tui as unknown as Tui;
 			const chat = findChat(host);
-			if (chat) {
+			const baseInput = host.handleViewportInput;
+			if (chat && typeof baseInput === "function") {
 				chat.render = (width) => renderChat(host, theme, chat, width);
-				// Pi sends no leave event. Clear hover when the mouse moves or scrolls anywhere else in the chat.
-				chat.handleMouse = (event) => {
+				// Pi sends no leave event, and the chat gets no events outside its lines. The viewport gets every mouse
+				// event, also over the editor, the scrollbar and overlays. Clear hover when no row takes the event.
+				host.handleViewportInput = function (data) {
+					if (!MOUSE_INPUT.test(data)) return baseInput.call(this, data);
 					hoverSeen = false;
-					const result = baseHandleMouse.call(chat, event);
-					if (!hoverSeen) setHover(host);
-					return result;
+					try {
+						return baseInput.call(this, data);
+					} finally {
+						if (!hoverSeen) setHover(host);
+					}
 				};
 				restore = () => {
 					setHover(host);
 					delete (chat as { render?: unknown }).render;
-					delete (chat as { handleMouse?: unknown }).handleMouse;
+					delete host.handleViewportInput;
 					spinning = false;
 					ticker(host);
 					rows = new WeakMap();

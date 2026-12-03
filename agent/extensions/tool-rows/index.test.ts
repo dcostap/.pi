@@ -19,7 +19,7 @@ function setup(mode = "fullscreen") {
 	document.addChild(new Container());
 	document.addChild(new Container());
 	document.addChild(chat);
-	const tui = Object.assign(Object.create({ handleViewportInput: () => undefined }), {
+	const tui = Object.assign(Object.create({ handleViewportInput(this: { dispatch?(): void }) { this.dispatch?.(); } }), {
 		children: [document], mode, renders: 0, requestRender() { this.renders++; },
 	});
 	const handlers: Record<string, Function> = {};
@@ -220,16 +220,27 @@ test("hover underlines a row until the mouse moves elsewhere, and shutdown remov
 	user(chat, "look");
 	tool(chat, tui, "read", { path: "a.ts" }, ok);
 	const row = lines(chat).indexOf(" ✓ read a.ts");
-	const move = (y: number) => chat.handleMouse({
-		type: "move", button: "none", x: 2, y, screenX: 2, screenY: y, width: 60, height: 999, shift: false, alt: false, ctrl: false,
-	} as never);
+	const height = lines(chat).length;
+	// Like Pi's viewport: the chat gets only the moves over its lines.
+	const move = (y: number) => {
+		tui.dispatch = () => y < height && chat.handleMouse({
+			type: "move", button: "none", x: 2, y, screenX: 2, screenY: y, width: 60, height, shift: false, alt: false, ctrl: false,
+		} as never);
+		tui.handleViewportInput(`\x1b[<35;3;${y + 1}M`);
+	};
 	move(row);
 	expect(chat.render(60)[row]).toContain("\x1b[4m");
 	move(0);
 	expect(chat.render(60)[row]).not.toContain("\x1b[4m");
-	expect(Object.hasOwn(chat, "handleMouse")).toBe(true);
+	move(row);
+	move(height + 5);
+	expect(chat.render(60)[row]).not.toContain("\x1b[4m");
+	move(row);
+	tui.handleViewportInput("a");
+	expect(chat.render(60)[row]).toContain("\x1b[4m");
+	expect(Object.hasOwn(tui, "handleViewportInput")).toBe(true);
 	handlers.session_shutdown!();
-	expect(Object.hasOwn(chat, "handleMouse")).toBe(false);
+	expect(Object.hasOwn(tui, "handleViewportInput")).toBe(false);
 	expect(Object.hasOwn(chat, "render")).toBe(false);
 });
 
