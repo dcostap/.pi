@@ -237,19 +237,18 @@ class Header implements Component {
 	invalidate() {}
 }
 
-/** Pi's standard rendering of the calls, under the row: no blank line first, indented to the tool name. */
+// The tool name starts after outputPad and the icon. Pi's box adds outputPad on its left side, so its text lines up.
+const BODY_INDENT = 2;
+
+/** Pi's standard rendering of the calls, under the row: no blank line first, its text lined up with the tool name. */
 class Body implements Component {
 	private box = new Container();
 	private skipped = 0;
 
 	constructor(private row: Row) {}
 
-	private get indent(): number {
-		return (call(this.row.calls[0]!).outputPad ?? 1) + 2;
-	}
-
 	render(width: number): string[] {
-		const indent = this.indent;
+		const indent = BODY_INDENT;
 		this.box.children = this.row.calls;
 		const lines = this.box.render(Math.max(1, width - indent)) as string[];
 		this.skipped = lines[0]?.trim() === "" ? 1 : 0;
@@ -257,7 +256,7 @@ class Body implements Component {
 	}
 
 	handleMouse(event: TuiMouseEvent) {
-		const indent = this.indent;
+		const indent = BODY_INDENT;
 		if (event.x < indent) return undefined;
 		return this.box.handleMouse({
 			...event, x: event.x - indent, width: Math.max(1, event.width - indent),

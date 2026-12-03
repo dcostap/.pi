@@ -148,8 +148,8 @@ test("a click on a row shows the standard rendering and a second click hides it"
 	click(chat, 1);
 	const open = lines(chat);
 	expect(open[1]).toBe(" ✓ read a.ts, b.ts");
-	// The first call's box starts on the next line, indented to the tool name.
-	expect(chat.render(60)[2]).toMatch(/^   \x1b\[/);
+	// The first call's box starts on the next line. Its padding lines its text up with the tool name.
+	expect(chat.render(60)[2]).toMatch(/^  \x1b\[/);
 	expect(open.filter((line) => line.includes("output of read"))).toHaveLength(2);
 	// The row after an open row gets a blank line.
 	expect(open.slice(-2)).toEqual(["", " ✓ bash ls"]);
