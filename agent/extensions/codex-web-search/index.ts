@@ -6,8 +6,9 @@ import {
 	truncateHead,
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum } from "@earendil-works/pi-ai";
-import { Text } from "@earendil-works/pi-tui";
+import { Container, Spacer, Text } from "@earendil-works/pi-tui";
 import { linkFile } from "../_shared/file-links.ts";
+import { markdownPreview } from "../_shared/markdown-preview.ts";
 import { Type, type Static } from "typebox";
 import { mkdir, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
@@ -149,25 +150,6 @@ function resultText(result: any): string {
 		.trim();
 }
 
-function renderOutputPreview(output: string, expanded: boolean, theme: any): string {
-	if (!output) return theme.fg("muted", "No output returned");
-	const allLines = output.replace(/\r/g, "").split("\n");
-	const maxLines = expanded ? 120 : 14;
-	const maxChars = expanded ? 16_000 : 3_000;
-	let shown = allLines.slice(0, maxLines).join("\n");
-	if (shown.length > maxChars) shown = `${shown.slice(0, maxChars).trimEnd()}…`;
-	const hiddenLines = Math.max(0, allLines.length - shown.split("\n").length);
-	const truncated = hiddenLines > 0 || output.length > shown.length;
-	let rendered = `\n\n${theme.fg("toolOutput", shown)}`;
-	if (truncated) {
-		const hint = expanded
-			? `display truncated; ${allLines.length} total lines`
-			: `${allLines.length} total lines; Ctrl+O to expand`;
-		rendered += theme.fg("muted", `\n… (${hint})`);
-	}
-	return rendered;
-}
-
 export default function codexWebSearchExtension(pi: ExtensionAPI) {
 	let firecrawlSearchDisplaced = false;
 	registerCitationHandling(pi);
@@ -200,7 +182,7 @@ export default function codexWebSearchExtension(pi: ExtensionAPI) {
 			return component;
 		},
 		renderResult(result, { expanded, isPartial }, theme, context) {
-			const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+			const component = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
 			if (isPartial) {
 				component.setText(theme.fg("warning", "Searching through OpenAI Codex…"));
 				return component;
@@ -210,15 +192,14 @@ export default function codexWebSearchExtension(pi: ExtensionAPI) {
 				component.setText(theme.fg("error", `✗ ${output || "Codex search failed"}`));
 				return component;
 			}
-			const artifact = result.details?.artifactPath
-				? `\n${theme.fg("muted", "Full result: ")}${linkFile(theme.fg("muted", result.details.artifactPath), result.details.artifactPath, context.cwd)}`
-				: "";
-			component.setText(
-				theme.fg("success", "✓ Codex search complete") +
-				renderOutputPreview(output, expanded, theme) +
-				artifact,
-			);
-			return component;
+			const view = new Container();
+			view.addChild(new Text(theme.fg("success", "✓ Codex search complete"), 0, 0));
+			view.addChild(new Spacer(1));
+			view.addChild(output ? markdownPreview(output, expanded, theme, context.keyHint, 14) : new Text(theme.fg("muted", "No output returned"), 0, 0));
+			if (result.details?.artifactPath) {
+				view.addChild(new Text(`${theme.fg("muted", "Full result: ")}${linkFile(theme.fg("muted", result.details.artifactPath), result.details.artifactPath, context.cwd)}`, 0, 0));
+			}
+			return view;
 		},
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			onUpdate?.({ content: [{ type: "text", text: "Resolving OpenAI Codex authentication…" }] });

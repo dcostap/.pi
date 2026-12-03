@@ -25,12 +25,13 @@ import {
 	type Theme,
 } from "@earendil-works/pi-coding-agent";
 import { StringEnum, type Model } from "@earendil-works/pi-ai";
-import { Box, Container, Markdown, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, type TUI } from "@earendil-works/pi-tui";
+import { Box, Container, Markdown, Spacer, Text, matchesKey, truncateToWidth, visibleWidth, type Component, type TUI } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { installCouncil, installCouncilMember, COUNCIL_RULES } from './council.ts';
 import { agentName } from './agent-name.ts';
 import { buildConversationTranscript } from "../_shared/conversation-transcript.ts";
 import { withPreservedAnsiBackground } from "../_shared/ansi-background.ts";
+import { markdownPreview } from "../_shared/markdown-preview.ts";
 import { cacheHitRate, formatCacheHitRate, type CompletionSnapshot } from "./completion.ts";
 import {
 	buildMainInstructions,
@@ -2765,21 +2766,12 @@ function textOrMarkdownResult(resultValue: any, options: { expanded: boolean; is
 	return component;
 }
 
-const FINAL_ANSWER_PREVIEW_LINES = 8;
-
-function finalAnswerView(heading: string, answer: string, expanded: boolean, moreHint: (count: number) => string) {
-	const markdown = new Markdown(answer, 0, 0, getMarkdownTheme());
-	return {
-		render(width: number): string[] {
-			const lines = markdown.render(width);
-			const shown = expanded ? lines : lines.slice(0, FINAL_ANSWER_PREVIEW_LINES);
-			const hidden = lines.length - shown.length;
-			return [truncateToWidth(heading, width), ...shown, ...(hidden > 0 ? [truncateToWidth(moreHint(hidden), width)] : [])];
-		},
-		invalidate() {
-			markdown.invalidate();
-		},
-	};
+/** A heading line above a Markdown preview. */
+function headedMarkdown(heading: string, markdown: Component): Container {
+	const container = new Container();
+	container.addChild(new Text(heading, 0, 0));
+	container.addChild(markdown);
+	return container;
 }
 
 function idsFromHandleFileValue(value: unknown): string[] {
@@ -3451,7 +3443,6 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 		},
 		renderCall(args, theme, context) {
 			const input = args as any;
-			const component = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
 			const heading = theme.fg("toolTitle", theme.bold("Message subagent"));
 			const target = input?.id
 				? String(input.id)
@@ -3461,9 +3452,9 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 						? `batch ${input.batch_id}`
 						: input?.all_active_and_parked === true ? "all active and parked" : "";
 			const id = target ? ` ${theme.fg("accent", target)}` : "";
-			const message = typeof input?.message === "string" ? input.message : "";
-			component.setText(`${heading}${id}${message ? `\n\n${message}` : ""}`);
-			return component;
+			const message = typeof input?.message === "string" ? input.message.trim() : "";
+			if (!message) return toolHeader("Message subagent", target, theme, context.lastComponent);
+			return headedMarkdown(`${heading}${id}\n`, markdownPreview(message, context.expanded, theme, context.keyHint));
 		},
 		renderResult(resultValue, options, theme, context) {
 			if (context.isError) return textOrMarkdownResult(resultValue, { ...options, isError: true }, theme, context.lastComponent);
@@ -3619,7 +3610,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 			const heading = theme.fg("success", "✓ Final answer") + (agent ? ` · ${theme.fg("accent", agent.id)}` : "") + ` · ${theme.fg("muted", runId)}`;
 			// Skip the "# Subagent result" title and the "> id · run · outcome" line; the heading shows them.
 			const answer = resultText(resultValue).split("\n\n").slice(2).join("\n\n");
-			return finalAnswerView(heading, answer, options.expanded, (count) => theme.fg("dim", `… ${count} more lines (${context.keyHint("app.tools.expand", "to expand")})`));
+			return headedMarkdown(heading, markdownPreview(answer, options.expanded, theme, context.keyHint));
 		},
 	});
 

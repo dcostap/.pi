@@ -1,6 +1,7 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Container, Text } from "@earendil-works/pi-tui";
 import { linkFile, linkUrl } from "../../_shared/file-links.ts";
+import { markdownPreview } from "../../_shared/markdown-preview.ts";
 import { Type } from "typebox";
 import { loadConfig } from "./config.ts";
 import { ConcurrencyLimiter } from "./concurrency-limiter.ts";
@@ -14,7 +15,7 @@ function oneLine(value: unknown, max = 90): string {
 }
 
 function renderLine(text: string, theme: any, context: any) {
-	const component = (context.lastComponent as Text | undefined) ?? new Text("", 0, 0);
+	const component = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
 	component.setText(text);
 	return component;
 }
@@ -70,6 +71,35 @@ function renderToolOutputBlock(output: string, expanded: boolean, theme: any, ma
 		text += theme.fg("muted", `\n... (${remaining} more lines, ${lines.length} total, Ctrl+O to expand)`);
 	}
 	return text;
+}
+
+/** Plain text with Markdown sections between. */
+function mixedView(expanded: boolean, theme: any, context: any) {
+	const view = new Container();
+	let afterMarkdown = false;
+	return {
+		view,
+		text(value: string) {
+			// Plain text segments start with a line break. After a section, a Text row already starts a new line.
+			const text = afterMarkdown ? value.replace(/^\n/, "") : value;
+			if (text) view.addChild(new Text(text, 0, 0));
+		},
+		markdown(body: string) {
+			view.addChild(markdownPreview(body.trim(), expanded, theme, context.keyHint, 10));
+			afterMarkdown = true;
+		},
+	};
+}
+
+/** The page content that the agent got, when the extractor produced Markdown. */
+function markdownContent(output: string, d: any): string | undefined {
+	const markdown = d.method === "jina" || d.method === "firecrawl" || d.extractor === "defuddle" || d.extractor === "turndown";
+	const label = { content: "Extracted content", preview: "Extracted content preview" }[d.outputMode as string];
+	if (!markdown || !label) return undefined;
+	const start = output.indexOf(`\n${label}:\n\n`);
+	const end = output.lastIndexOf("\nArtifacts:");
+	if (start < 0 || end < start) return undefined;
+	return output.slice(start + label.length + 4, end);
 }
 
 function githubPayloadKind(details: any): { label: string; note: string } {
@@ -173,7 +203,13 @@ export default function (pi: ExtensionAPI) {
 			const errorResult = renderErrorResult(result, theme, context);
 			if (errorResult) return errorResult;
 			const d = result.details || {};
+			const rows = mixedView(expanded, theme, context);
 			let text = theme.fg("success", "✓");
+			const markdown = (label: string, body: string) => {
+				rows.text(`${text}\n\n${theme.fg("success", label)}`);
+				text = "";
+				rows.markdown(body);
+			};
 			if (d.method) text += ` ${theme.fg("muted", d.method)}`;
 			if (d.method === "github") {
 				const output = textOutput(result);
@@ -184,7 +220,7 @@ export default function (pi: ExtensionAPI) {
 				if (d.requestedPath) text += `\n${theme.fg("success", "Requested path:")} ${theme.fg("dim", String(d.requestedPath))}`;
 				text += `\n${theme.fg("success", "Payload:")} ${theme.fg("accent", payload.label)}`;
 				text += `\n${theme.fg("muted", payload.note)}`;
-				if (d.answer) text += `\n\n${theme.fg("success", "Answer:")}\n${String(d.answer).trim()}`;
+				if (d.answer) markdown("Answer:", String(d.answer));
 				if (d.contentTruncated) text += `\n${theme.fg("warning", "Content:")} ${theme.fg("muted", "bounded before answer processing")}`;
 				text += renderGitHubInjectedBlock(githubPreviewOnly(output), expanded, theme);
 				if (d.artifactDir) text += `\n\n${theme.fg("success", "Artifact directory:")} ${linkFile(theme.fg("dim", String(d.artifactDir)), String(d.artifactDir), context.cwd)}`;
@@ -194,7 +230,8 @@ export default function (pi: ExtensionAPI) {
 						if (value) text += `\n- ${key}: ${linkFile(theme.fg("dim", String(value)), String(value), context.cwd)}`;
 					}
 				}
-				return renderLine(text, theme, context);
+				rows.text(text);
+				return rows.view;
 			}
 			if (d.qualityReason || d.quality) {
 				const quality = d.quality === "OK" ? theme.fg("success", "OK") : d.quality ? theme.fg("warning", String(d.quality)) : "";
@@ -231,9 +268,13 @@ export default function (pi: ExtensionAPI) {
 			}
 			if (d.youtubeTranscriptStatus === "used") text += `\n${theme.fg("success", "YouTube transcript:")} ${theme.fg("success", "yt-dlp captions used")}`;
 			if (d.youtubeTranscriptStatus === "unavailable") text += `\n${theme.fg("warning", "YouTube transcript:")} ${theme.fg("muted", `yt-dlp unavailable/no captions${d.youtubeTranscriptError ? ` — ${oneLine(d.youtubeTranscriptError, 90)}` : ""}`)}`;
-			if (d.answer) text += `\n\n${theme.fg("success", "Answer:")}\n${String(d.answer).trim()}`;
-			if (d.tldr) text += `\n\n${theme.fg("success", "TL;DR:")}\n${String(d.tldr).trim()}`;
-			if (!d.answer && !d.tldr) text += renderToolOutputBlock(textOutput(result), expanded, theme);
+			if (d.answer) markdown("Answer:", String(d.answer));
+			if (d.tldr) markdown("TL;DR:", String(d.tldr));
+			if (!d.answer && !d.tldr) {
+				const content = markdownContent(textOutput(result), d);
+				if (content?.trim()) markdown("Result:", content);
+				else text += renderToolOutputBlock(textOutput(result), expanded, theme);
+			}
 			if (d.files && Object.keys(d.files).length > 0) {
 				text += `\n\n${theme.fg("success", "Artifacts:")}`;
 				for (const [key, value] of Object.entries(d.files)) {
@@ -241,7 +282,8 @@ export default function (pi: ExtensionAPI) {
 				}
 			}
 			if (d.artifactDir) text += `\n- artifactDir: ${linkFile(theme.fg("dim", d.artifactDir), d.artifactDir, context.cwd)}`;
-			return renderLine(text, theme, context);
+			rows.text(text);
+			return rows.view;
 		},
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			if (fetchLimiter.active >= fetchLimiter.maxConcurrency) {
