@@ -26,6 +26,8 @@ interface ToolResultLike {
 interface RenderOptions {
 	expanded: boolean;
 	isPartial: boolean;
+	/** Pi's keyHint from the render context. The imported keyHint cannot see the user's keybindings. */
+	keyHint?: typeof keyHint;
 }
 
 export function renderSshCall(
@@ -81,7 +83,7 @@ export function renderSshResult(
 	}
 
 	const lines = text.split("\n");
-	const visible = options.expanded ? lines : collapseLines(lines, options.isPartial);
+	const visible = options.expanded ? lines : collapseLines(lines, options.isPartial, (options.keyHint ?? keyHint)("app.tools.expand", "to expand"));
 	const details = result.details ?? {};
 	const outputPaths = [details.fullOutputPath, ...(Array.isArray(details.fullOutputPaths) ? details.fullOutputPaths : [])]
 		.filter((path): path is string => typeof path === "string" && path.length > 0);
@@ -107,13 +109,13 @@ function collapseCommand(command: string): string {
 	return shown.join("\n");
 }
 
-function collapseLines(lines: string[], isPartial: boolean): string[] {
+function collapseLines(lines: string[], isPartial: boolean, expandHint: string): string[] {
 	const limit = isPartial ? 8 : 14;
 	if (lines.length <= limit) return lines;
 	const headCount = isPartial ? 1 : 8;
 	const tailCount = limit - headCount - 1;
 	const hidden = lines.length - headCount - tailCount;
-	const hint = `... (${hidden} hidden lines, ${keyHint("app.tools.expand", "to expand")})`;
+	const hint = `... (${hidden} hidden lines, ${expandHint})`;
 	return [...lines.slice(0, headCount), hint, ...lines.slice(-tailCount)];
 }
 

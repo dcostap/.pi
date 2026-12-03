@@ -263,7 +263,7 @@ export default function sshSessionExtension(pi: ExtensionAPI) {
 		renderResult(result, options, theme, context) {
 			return renderSshResult(
 				result,
-				options,
+				{ ...options, keyHint: context.keyHint },
 				theme,
 				context.lastComponent as Text | undefined,
 				context.isError,

@@ -8,7 +8,6 @@ import { fileURLToPath } from "node:url";
 import {
 	getMarkdownTheme,
 	getAgentDir,
-	keyHint,
 	AssistantMessageComponent,
 	BashExecutionComponent,
 	BranchSummaryMessageComponent,
@@ -2648,7 +2647,7 @@ function agentCounts(agents: DisplayAgent[]): string {
 	return order.filter((state) => counts.has(state)).map((state) => `${counts.get(state)} ${state}`).join(" · ");
 }
 
-function agentRows(agents: DisplayAgent[], batches: DisplayBatch[], theme: Theme, expanded: boolean, maxCollapsed = 4, showMoreHint = true): string {
+function agentRows(agents: DisplayAgent[], batches: DisplayBatch[], theme: Theme, expanded: boolean, detailsHint: string, maxCollapsed = 4): string {
 	type DisplayNode = { id: string; parentId?: string; createdAt: number; active: boolean; kind: "agent"; agent: DisplayAgent }
 		| { id: string; parentId?: string; createdAt: number; active: boolean; kind: "batch"; batch: DisplayBatch };
 	const batchIds = new Set(batches.map((batch) => batch.id));
@@ -2715,7 +2714,7 @@ function agentRows(agents: DisplayAgent[], batches: DisplayBatch[], theme: Theme
 		};
 	});
 	const renderedRows = renderSubagentTable(rows, Number.POSITIVE_INFINITY);
-	if (tree.omitted > 0 && showMoreHint) renderedRows.push(theme.fg("dim", `… ${tree.omitted} more (${keyHint("app.tools.expand", "details")})`));
+	if (tree.omitted > 0) renderedRows.push(theme.fg("dim", `… ${tree.omitted} more (${detailsHint})`));
 	return renderedRows.join("\n");
 }
 
@@ -2725,7 +2724,7 @@ function toolHeader(label: string, detail: string, theme: Theme, lastComponent?:
 	return component;
 }
 
-function agentSummaryResult(resultValue: any, options: { expanded: boolean; isPartial: boolean; isError?: boolean }, theme: Theme, lastComponent?: unknown, verb = "Subagents"): Text {
+function agentSummaryResult(resultValue: any, options: { expanded: boolean; isPartial: boolean; isError?: boolean; keyHint: (keybinding: string, description: string) => string }, theme: Theme, lastComponent?: unknown, verb = "Subagents"): Text {
 	const component = lastComponent instanceof Text ? lastComponent : new Text("", 0, 0);
 	const agents = displayAgents(resultValue?.details);
 	const batches = displayBatches(resultValue?.details);
@@ -2748,7 +2747,7 @@ function agentSummaryResult(resultValue: any, options: { expanded: boolean; isPa
 	const omitted = Number(resultValue?.details?.omittedAgents ?? 0);
 	const summary = `${prefix}${counts ? ` · ${counts}` : ""}${totalCost > 0 ? ` · ${formatCost(totalCost)}` : ""}${omitted > 0 ? ` · ${omitted} older omitted` : ""}`;
 	const background = options.isPartial ? "toolPendingBg" : "toolSuccessBg";
-	const content = `${summary}\n${agentRows(agents, batches, theme, options.expanded)}`;
+	const content = `${summary}\n${agentRows(agents, batches, theme, options.expanded, options.keyHint("app.tools.expand", "details"))}`;
 	component.setText(withPreservedAnsiBackground(content, (text) => theme.bg(background, text), { keepOpen: true }));
 	return component;
 }
@@ -3327,7 +3326,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 			return toolHeader("Start subagent", detail, theme, context.lastComponent);
 		},
 		renderResult(resultValue, options, theme, context) {
-			return agentSummaryResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent, options.isPartial ? "Starting" : "Accepted");
+			return agentSummaryResult(resultValue, { ...options, isError: context.isError, keyHint: context.keyHint }, theme, context.lastComponent, options.isPartial ? "Starting" : "Accepted");
 		},
 	});
 
@@ -3356,7 +3355,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 			return toolHeader("List subagents", "", theme, context.lastComponent);
 		},
 		renderResult(resultValue, options, theme, context) {
-			return agentSummaryResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent, "Known");
+			return agentSummaryResult(resultValue, { ...options, isError: context.isError, keyHint: context.keyHint }, theme, context.lastComponent, "Known");
 		},
 	});
 
@@ -3390,7 +3389,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 		},
 		renderResult(resultValue, options, theme, context) {
 			if (options.expanded && !options.isPartial && !context.isError) return new Text(resultText(resultValue), 0, 0);
-			return agentSummaryResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent, "Status");
+			return agentSummaryResult(resultValue, { ...options, isError: context.isError, keyHint: context.keyHint }, theme, context.lastComponent, "Status");
 		},
 	});
 
@@ -3638,7 +3637,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 			return toolHeader("Stop subagents", detail, theme, context.lastComponent);
 		},
 		renderResult(resultValue, options, theme, context) {
-			return agentSummaryResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent, "Stopped");
+			return agentSummaryResult(resultValue, { ...options, isError: context.isError, keyHint: context.keyHint }, theme, context.lastComponent, "Stopped");
 		},
 	});
 
