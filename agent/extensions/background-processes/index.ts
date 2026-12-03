@@ -26,6 +26,7 @@ import {
 	renderBackgroundToolCall,
 	renderBackgroundToolResult,
 	type BackgroundProcessLookup,
+	type BackgroundToolResultOptions,
 	type BackgroundToolName,
 } from "./ui/tool-call.ts";
 import { MANAGED_WORK_STATE_EVENT } from "../_shared/managed-work.ts";
@@ -137,9 +138,9 @@ export default function backgroundProcessesExtension(pi: ExtensionAPI) {
 			result: { content: Array<{ type: string; text?: string }>; details?: unknown },
 			options: { expanded: boolean; isPartial: boolean },
 			theme: Theme,
-			context: { lastComponent?: unknown; isError?: boolean },
+			context: { lastComponent?: unknown; isError?: boolean; keyHint: BackgroundToolResultOptions["keyHint"] },
 		) {
-			return renderBackgroundToolResult(toolName, result, options, theme, context.lastComponent as Component | undefined, context.isError);
+			return renderBackgroundToolResult(toolName, result, { ...options, keyHint: context.keyHint }, theme, context.lastComponent as Component | undefined, context.isError);
 		},
 	});
 
@@ -317,8 +318,8 @@ export default function backgroundProcessesExtension(pi: ExtensionAPI) {
 		},
 	});
 
-	pi.registerMessageRenderer("background-process-result", (message, { expanded }, theme) => {
-		return renderBackgroundCompletionMessage(message, { expanded }, theme);
+	pi.registerMessageRenderer("background-process-result", (message, { expanded, keyHint }, theme) => {
+		return renderBackgroundCompletionMessage(message, { expanded, keyHint }, theme);
 	});
 
 	pi.on("session_start", async (_event, ctx) => {

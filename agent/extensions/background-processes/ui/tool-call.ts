@@ -26,6 +26,12 @@ export interface BackgroundToolResult {
 export interface BackgroundToolResultOptions {
 	expanded: boolean;
 	isPartial: boolean;
+	/** Pi's keyHint from the render context. The imported keyHint cannot see the user's keybindings. */
+	keyHint?: typeof keyHint;
+}
+
+function expandHint(options: Pick<BackgroundToolResultOptions, "keyHint">): string {
+	return (options.keyHint ?? keyHint)("app.tools.expand", "to expand");
 }
 
 export interface BackgroundCompletionMessage {
@@ -113,6 +119,7 @@ export function renderBackgroundToolResult(
 ): Component {
 	const component = previous instanceof Container ? previous : new Container();
 	component.clear();
+	const hint = expandHint(options);
 	const text = stripBackgroundNotice(sanitizeTerminalText(textContent(result)).trimEnd());
 	const details = (result.details ?? {}) as Record<string, unknown>;
 
@@ -131,24 +138,24 @@ export function renderBackgroundToolResult(
 	const many = Array.isArray(details.processes) ? details.processes.map(asView).filter((view) => view !== undefined) : [];
 
 	if (toolName === "bash_bg_start" && single) {
-		if (single.settled) addProcessBlock(component, single, theme, options.expanded, PREVIEW_LINES);
+		if (single.settled) addProcessBlock(component, single, theme, options.expanded, PREVIEW_LINES, hint);
 		else component.addChild(new Text(`\n${theme.fg("muted", "→ running in background as ")}${theme.fg("accent", single.id)}`, 0, 0));
 		return component;
 	}
 
 	if (toolName === "bash_bg_status" && single) {
-		addProcessBlock(component, single, theme, options.expanded, PREVIEW_LINES);
+		addProcessBlock(component, single, theme, options.expanded, PREVIEW_LINES, hint);
 		return component;
 	}
 
 	if (toolName === "bash_bg_status" && Array.isArray(details.processes)) {
-		addProcessList(component, many, Number(details.omitted) || 0, theme, options.expanded);
+		addProcessList(component, many, Number(details.omitted) || 0, theme, options.expanded, hint);
 		return component;
 	}
 
 	if (toolName === "bash_bg_wait" && many.length > 0) {
-		if (many.length === 1) addProcessBlock(component, many[0]!, theme, options.expanded, PREVIEW_LINES);
-		else for (const view of many) addProcessBlock(component, view, theme, options.expanded, MULTI_PREVIEW_LINES, true);
+		if (many.length === 1) addProcessBlock(component, many[0]!, theme, options.expanded, PREVIEW_LINES, hint);
+		else for (const view of many) addProcessBlock(component, view, theme, options.expanded, MULTI_PREVIEW_LINES, hint, true);
 		const running = many.filter((view) => !view.settled).map((view) => view.id);
 		if (!options.isPartial && running.length > 0) {
 			const reason = details.interruptedBySteer
@@ -170,7 +177,7 @@ export function renderBackgroundToolResult(
 	}
 
 	// Results from older sessions or unexpected shapes: show the text like bash output.
-	if (text) addOutputPreview(component, text, theme, options.expanded, PREVIEW_LINES);
+	if (text) addOutputPreview(component, text, theme, options.expanded, PREVIEW_LINES, hint);
 	return component;
 }
 
@@ -196,9 +203,10 @@ export function asBashTransfer(value: unknown): BashTransferView | undefined {
 
 export function renderBackgroundCompletionMessage(
 	message: BackgroundCompletionMessage,
-	options: Pick<BackgroundToolResultOptions, "expanded">,
+	options: Pick<BackgroundToolResultOptions, "expanded" | "keyHint">,
 	theme: Theme,
 ): Box {
+	const hint = expandHint(options);
 	const details = (message.details ?? {}) as { processes?: unknown };
 	const views = Array.isArray(details.processes) ? details.processes.map(asView).filter((view) => view !== undefined) : [];
 	const failed = views.some((view) => view.status === "failed");
@@ -209,11 +217,11 @@ export function renderBackgroundCompletionMessage(
 		const text = sanitizeTerminalText(message.content).trimEnd();
 		body.addChild(new Text(theme.fg("toolTitle", theme.bold("background process finished")), 0, 0));
 		const linkedText = linkFilePaths(text, views.flatMap((view) => view.fullOutputPath ? [view.fullOutputPath] : []), views[0]?.cwd ?? "");
-		addOutputPreview(body, linkedText, theme, options.expanded, PREVIEW_LINES);
+		addOutputPreview(body, linkedText, theme, options.expanded, PREVIEW_LINES, hint);
 	} else {
 		views.forEach((view, index) => {
 			body.addChild(new Text(`${index === 0 ? "" : "\n"}${processHeadline(view, theme, true)}`, 0, 0));
-			if (view.preview) addOutputPreview(body, view.preview, theme, false, views.length === 1 ? PREVIEW_LINES : MULTI_PREVIEW_LINES);
+			if (view.preview) addOutputPreview(body, view.preview, theme, false, views.length === 1 ? PREVIEW_LINES : MULTI_PREVIEW_LINES, hint);
 			if (view.fullOutputPath) body.addChild(fullOutputLink(view, theme));
 		});
 	}
@@ -230,10 +238,11 @@ function addProcessBlock(
 	theme: Theme,
 	expanded: boolean,
 	previewLines: number,
+	hint: string,
 	withHeadline = false,
 ): void {
 	if (withHeadline) container.addChild(new Text(`\n${processHeadline(view, theme, false)}`, 0, 0));
-	if (view.preview) addOutputPreview(container, view.preview, theme, expanded, previewLines);
+	if (view.preview) addOutputPreview(container, view.preview, theme, expanded, previewLines, hint);
 	else if (!withHeadline) container.addChild(new Text(`\n${theme.fg("muted", view.settled ? "(no output)" : "(no output yet)")}`, 0, 0));
 	if (view.errorText) container.addChild(new Text(theme.fg("error", cleanInline(view.errorText)), 0, 0));
 	if (view.fullOutputPath) container.addChild(fullOutputLink(view, theme));
@@ -245,7 +254,7 @@ function fullOutputLink(view: ProcessView, theme: Theme): Text {
 	return new Text(`\n${theme.fg("warning", "[Full output: ")}${linkFile(theme.fg("warning", path), path, view.cwd)}${theme.fg("warning", "]")}`, 0, 0);
 }
 
-function addProcessList(container: Container, views: ProcessView[], omitted: number, theme: Theme, expanded: boolean): void {
+function addProcessList(container: Container, views: ProcessView[], omitted: number, theme: Theme, expanded: boolean, hint: string): void {
 	if (views.length === 0) {
 		container.addChild(new Text(`\n${theme.fg("muted", "No background processes.")}`, 0, 0));
 		return;
@@ -253,7 +262,7 @@ function addProcessList(container: Container, views: ProcessView[], omitted: num
 	const visible = expanded ? views : views.slice(-LIST_COLLAPSED_ROWS);
 	const hidden = views.length - visible.length + omitted;
 	const lines = visible.map((view) => processHeadline(view, theme, false));
-	if (hidden > 0) lines.unshift(theme.fg("muted", `... (${hidden} older,`) + ` ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`);
+	if (hidden > 0) lines.unshift(theme.fg("muted", `... (${hidden} older,`) + ` ${hint}${theme.fg("muted", ")")}`);
 	container.addChild(new Text(`\n${lines.join("\n")}`, 0, 0));
 }
 
@@ -305,7 +314,7 @@ function killLine(outcome: KillView["outcome"], view: ProcessView, theme: Theme)
 }
 
 /** Output styled and collapsed like Pi's bash tool: the last lines by visual height, with an expand hint. */
-function addOutputPreview(container: Container, text: string, theme: Theme, expanded: boolean, maxLines: number): void {
+function addOutputPreview(container: Container, text: string, theme: Theme, expanded: boolean, maxLines: number, expandText: string): void {
 	const output = text.replace(/\s+$/u, "");
 	if (!output) return;
 	const styled = output.split("\n").map((line) => theme.fg("toolOutput", line)).join("\n");
@@ -321,7 +330,7 @@ function addOutputPreview(container: Container, text: string, theme: Theme, expa
 				const preview = truncateToVisualLines(styled, maxLines, width, 0, "end");
 				const hint = preview.skippedCount > 0
 					? [truncateToWidth(
-						theme.fg("muted", `... (${preview.skippedCount} earlier lines,`) + ` ${keyHint("app.tools.expand", "to expand")}${theme.fg("muted", ")")}`,
+						theme.fg("muted", `... (${preview.skippedCount} earlier lines,`) + ` ${expandText}${theme.fg("muted", ")")}`,
 						width,
 						"...",
 					)]
