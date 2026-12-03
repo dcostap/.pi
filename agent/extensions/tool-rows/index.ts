@@ -72,16 +72,6 @@ function shortPath(state: Call, path: string): string {
 
 function summary(state: Call): string {
 	const args = state.args && typeof state.args === "object" ? state.args as Record<string, unknown> : {};
-	// The patch text starts with its syntax. Its file names are the useful part.
-	if (state.toolName === "apply_patch" && typeof args.input === "string") {
-		const files: string[] = [];
-		for (const [, kind, path] of args.input.matchAll(/^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/gm)) {
-			const name = shortPath(state, oneLine(path!));
-			if (kind === "Move to" && files.length) files[files.length - 1] += ` → ${name}`;
-			else files.push(name);
-		}
-		return files.join(", ");
-	}
 	const key = SUMMARY_KEYS.find((name) => typeof args[name] === "string")
 		?? Object.keys(args).find((name) => typeof args[name] === "string");
 	if (!key) return "";
@@ -126,20 +116,55 @@ function countPatch(details: object, patch: string): { added: number; removed: n
 	return counts;
 }
 
-/** Each edited file once, in order, with the lines that its finished edits added and removed. */
-function editedFiles(calls: Call[]): { path: string; added: number; removed: number }[] {
-	const files = new Map<string, { path: string; added: number; removed: number }>();
-	for (const state of calls) {
-		const path = summary(state);
-		if (!path) continue;
-		let file = files.get(path);
-		if (!file) files.set(path, file = { path, added: 0, removed: 0 });
-		// Pi's edit result holds a unified patch.
-		const details = state.result?.details as { patch?: unknown } | undefined;
-		if (!details || typeof details.patch !== "string") continue;
-		const { added, removed } = countPatch(details, details.patch);
-		file.added += added;
-		file.removed += removed;
+type FileChange = { path: string; added: number; removed: number };
+
+/** The files of an apply_patch input, with the lines that it adds and removes. The cache holds one result per call. */
+const patches = new WeakMap<Component, { input: string; files: FileChange[] }>();
+function patchFiles(component: Component): FileChange[] {
+	const state = call(component);
+	const args = state.args as { input?: unknown } | undefined;
+	const input = typeof args?.input === "string" ? args.input : "";
+	let cached = patches.get(component);
+	if (cached?.input !== input) {
+		const files: FileChange[] = [];
+		let file: FileChange | undefined;
+		for (const line of input.split(/\r?\n/)) {
+			const header = /^\*\*\* (Add File|Update File|Delete File|Move to): (.+)$/.exec(line);
+			if (header) {
+				const name = shortPath(state, oneLine(header[2]!));
+				if (header[1] !== "Move to") files.push(file = { path: name, added: 0, removed: 0 });
+				else if (file) file.path += ` → ${name}`;
+			} else if (file && line[0] === "+") file.added++;
+			else if (file && line[0] === "-") file.removed++;
+		}
+		patches.set(component, cached = { input, files });
+	}
+	return cached.files;
+}
+
+/** Each changed file once, in order, with the lines that the successful calls added and removed. */
+function changedFiles(components: Component[]): FileChange[] {
+	const files = new Map<string, FileChange>();
+	for (const component of components) {
+		const state = call(component);
+		let changes: FileChange[];
+		if (state.toolName === "apply_patch") {
+			changes = patchFiles(component);
+		} else {
+			// Pi's edit result holds a unified patch.
+			const details = state.result?.details as { patch?: unknown } | undefined;
+			const counts = details && typeof details.patch === "string" ? countPatch(details, details.patch) : { added: 0, removed: 0 };
+			changes = [{ path: summary(state), ...counts }];
+		}
+		const done = state.result && !state.result.isError;
+		for (const change of changes) {
+			if (!change.path) continue;
+			let file = files.get(change.path);
+			if (!file) files.set(change.path, file = { path: change.path, added: 0, removed: 0 });
+			if (!done) continue;
+			file.added += change.added;
+			file.removed += change.removed;
+		}
 	}
 	return [...files.values()];
 }
@@ -172,8 +197,8 @@ class Header implements Component {
 				}
 				return styled + muted(text.slice(from));
 			});
-		} else if (name === "edit") {
-			texts = [editedFiles(calls).map(({ path, added, removed }) => muted(path)
+		} else if (name === "edit" || name === "apply_patch") {
+			texts = [changedFiles(row.calls).map(({ path, added, removed }) => muted(path)
 				+ (added ? ` ${theme.fg("toolDiffAdded", `+${added}`)}` : "")
 				+ (removed ? ` ${theme.fg("toolDiffRemoved", `-${removed}`)}` : "")).join(muted(", "))];
 		} else {

@@ -125,14 +125,17 @@ test("edit rows show each file once with its added and removed lines", () => {
 	expect(lines(chat)).toEqual(["", " ✗ edit a.ts +3 -1, b.ts -1, c.ts"]);
 });
 
-test("apply_patch rows show the patched files", () => {
+test("apply_patch rows show the patched files with their added and removed lines", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "apply_patch", {
 		input: "*** Begin Patch\r\n*** Update File: src/a.ts\r\n@@\n-x\n+y\n*** Add File: C:/repo/b.ts\n+z\n*** Delete File: c.ts\n"
 			+ "*** Update File: d.ts\n*** Move to: e.ts\n*** End Patch",
 	}, ok);
 	tool(chat, tui, "apply_patch", { input: "*** Begin Patch\n" }, ok);
-	expect(lines(chat)).toEqual(["", " ✓ apply_patch src/a.ts, b.ts, c.ts, d.ts → e.ts"]);
+	expect(lines(chat)).toEqual(["", " ✓ apply_patch src/a.ts +1 -1, b.ts +1, c.ts, d.ts → e.ts"]);
+	const failed = setup();
+	tool(failed.chat, failed.tui, "apply_patch", { input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-x\n+y\n*** End Patch" }, { isError: true });
+	expect(lines(failed.chat)).toEqual(["", " ✗ apply_patch a.ts"]);
 });
 
 test("a click on a row shows the standard rendering and a second click hides it", () => {
