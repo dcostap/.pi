@@ -2765,6 +2765,23 @@ function textOrMarkdownResult(resultValue: any, options: { expanded: boolean; is
 	return component;
 }
 
+const FINAL_ANSWER_PREVIEW_LINES = 8;
+
+function finalAnswerView(heading: string, answer: string, expanded: boolean, moreHint: (count: number) => string) {
+	const markdown = new Markdown(answer, 0, 0, getMarkdownTheme());
+	return {
+		render(width: number): string[] {
+			const lines = markdown.render(width);
+			const shown = expanded ? lines : lines.slice(0, FINAL_ANSWER_PREVIEW_LINES);
+			const hidden = lines.length - shown.length;
+			return [truncateToWidth(heading, width), ...shown, ...(hidden > 0 ? [truncateToWidth(moreHint(hidden), width)] : [])];
+		},
+		invalidate() {
+			markdown.invalidate();
+		},
+	};
+}
+
 function idsFromHandleFileValue(value: unknown): string[] {
 	if (Array.isArray(value)) return value.map((item) => typeof item === "string" ? item : isRecord(item) && typeof item.id === "string" ? item.id : "").filter(Boolean);
 	if (isRecord(value) && Array.isArray(value.agents)) return idsFromHandleFileValue(value.agents);
@@ -3596,15 +3613,13 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 			return toolHeader("Subagent result", `${input?.id ?? ""}${input?.run_id ? ` · ${input.run_id}` : " · latest"}`, theme, context.lastComponent);
 		},
 		renderResult(resultValue, options, theme, context) {
-			if (context.isError || options.expanded) return textOrMarkdownResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent, 320);
-			const component = context.lastComponent instanceof Text ? context.lastComponent : new Text("", 0, 0);
+			if (context.isError || options.isPartial) return textOrMarkdownResult(resultValue, { ...options, isError: context.isError }, theme, context.lastComponent, 320);
 			const agent = displayAgents(resultValue?.details)[0];
 			const runId = typeof resultValue?.details?.runId === "string" ? resultValue.details.runId : "latest";
 			const heading = theme.fg("success", "✓ Final answer") + (agent ? ` · ${theme.fg("accent", agent.id)}` : "") + ` · ${theme.fg("muted", runId)}`;
-			const raw = resultText(resultValue);
-			const answer = raw.includes("\n\n") ? raw.slice(raw.indexOf("\n\n") + 2) : raw;
-			component.setText(`${heading}\n${theme.fg("muted", oneLine(answer, 320))}`);
-			return component;
+			// Skip the "# Subagent result" title and the "> id · run · outcome" line; the heading shows them.
+			const answer = resultText(resultValue).split("\n\n").slice(2).join("\n\n");
+			return finalAnswerView(heading, answer, options.expanded, (count) => theme.fg("dim", `… ${count} more lines (${context.keyHint("app.tools.expand", "to expand")})`));
 		},
 	});
 
