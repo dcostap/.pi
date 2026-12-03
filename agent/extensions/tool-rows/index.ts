@@ -218,7 +218,8 @@ class Header implements Component {
 
 	handleMouse(event: TuiMouseEvent) {
 		const { tui, row } = this;
-		const hit = event.y >= (row.blank ? 1 : 0);
+		// After a press, Pi sends later events to the header until the release, also from outside its lines.
+		const hit = event.y >= (row.blank ? 1 : 0) && event.y < event.height;
 		if (event.type === "move") {
 			hoverSeen = true;
 			setHover(tui, hit ? row : undefined);

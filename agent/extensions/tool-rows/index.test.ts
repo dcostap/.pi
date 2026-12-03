@@ -241,6 +241,15 @@ test("hover underlines a row until the mouse moves elsewhere, and shutdown remov
 	move(row);
 	tui.handleViewportInput("a");
 	expect(chat.render(60)[row]).toContain("\x1b[4m");
+	// After a press, Pi sends events to the press target until the release, also from below it.
+	const press = chat.handleMouse({
+		type: "press", button: "left", x: 2, y: row, screenX: 2, screenY: row, width: 60, height, shift: false, alt: false, ctrl: false,
+	} as never) as { target: { component: { handleMouse(event: object): unknown }; height: number } };
+	tui.dispatch = () => press.target.component.handleMouse({
+		type: "move", button: "none", x: 2, y: press.target.height + 3, width: 60, height: press.target.height,
+	});
+	tui.handleViewportInput(`\x1b[<35;3;${height + 4}M`);
+	expect(chat.render(60)[row]).not.toContain("\x1b[4m");
 	expect(Object.hasOwn(tui, "handleViewportInput")).toBe(true);
 	handlers.session_shutdown!();
 	expect(Object.hasOwn(tui, "handleViewportInput")).toBe(false);
