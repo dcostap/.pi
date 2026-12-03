@@ -81,7 +81,7 @@ function summary(state: Call): string {
 
 /** One line for each part of a shell command, with its program names. The cache holds one result per call, because spinner frames redraw rows. */
 type CommandLine = { text: string; programs: [number, number][] };
-const MAX_COMMAND_LINES = 4;
+const MAX_COMMAND_LINES = 6;
 const commands = new WeakMap<Component, { command: string; lines: CommandLine[] }>();
 function bashLines(component: Component): CommandLine[] {
 	const state = call(component);
