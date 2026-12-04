@@ -125,6 +125,28 @@ test("edit rows show each file once with its added and removed lines", () => {
 	expect(lines(chat)).toEqual(["", " ✗ edit a.ts +3 -1, b.ts -1, c.ts"]);
 });
 
+test("edit estimates follow replacement blocks until the result supplies the diff", () => {
+	const { chat, tui } = setup();
+	const edit = tool(chat, tui, "edit", { path: "a.ts", edits: [{ oldText: "same\r\nold\r\n" }] });
+	expect(lines(chat)[1]).toBe(" · edit a.ts -2");
+	edit.updateArgs({ path: "a.ts", edits: [{ oldText: "same\r\nold\r\n", newText: "same\r\nnew\r\n" }, { oldText: "gone" }] });
+	expect(lines(chat)[1]).toBe(" · edit a.ts +2 -3");
+	edit.updateResult({ content: [], details: { patch: "@@\n same\n-old\n+new\n-gone" }, isError: false } as never);
+	expect(lines(chat)[1]).toBe(" ✓ edit a.ts +1 -2");
+});
+
+test("write rows count content lines while streaming without claiming a diff", () => {
+	const { chat, tui } = setup();
+	const write = tool(chat, tui, "write", { path: "a.ts", content: "" });
+	expect(lines(chat)[1]).toBe(" · write a.ts (0 lines)");
+	write.updateArgs({ path: "a.ts", content: "one\r\n" });
+	expect(lines(chat)[1]).toBe(" · write a.ts (1 line)");
+	write.updateArgs({ path: "a.ts", content: "one\r\n\r\nthree" });
+	write.updateResult({ content: [], isError: false } as never);
+	tool(chat, tui, "write", { path: "b.ts", content: "not written" }, { isError: true });
+	expect(lines(chat)[1]).toBe(" ✗ write a.ts (3 lines), b.ts");
+});
+
 test("apply_patch rows show the patched files with their added and removed lines", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "apply_patch", {
@@ -136,6 +158,19 @@ test("apply_patch rows show the patched files with their added and removed lines
 	const failed = setup();
 	tool(failed.chat, failed.tui, "apply_patch", { input: "*** Begin Patch\n*** Update File: a.ts\n@@\n-x\n+y\n*** End Patch" }, { isError: true });
 	expect(lines(failed.chat)).toEqual(["", " ✗ apply_patch a.ts"]);
+});
+
+test("grouped patch counts follow streamed input and drop a failed call's estimate", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "apply_patch", { input: "*** Begin Patch\n*** Add File: a.ts\n+one\n*** End Patch" }, ok);
+	const pending = tool(chat, tui, "apply_patch", {});
+	const input = "*** Begin Patch\n*** Update File: a.ts\n@@\n-old";
+	pending.updateArgs({ input });
+	expect(lines(chat)[1]).toBe(" · apply_patch a.ts +1 -1");
+	pending.updateArgs({ input: input + "\n+two\n*** Add File: b.ts\n+three" });
+	expect(lines(chat)[1]).toBe(" · apply_patch a.ts +2 -1, b.ts +1");
+	pending.updateResult({ content: [], isError: true } as never);
+	expect(lines(chat)[1]).toBe(" ✗ apply_patch a.ts +1, b.ts");
 });
 
 test("a click on a row shows the standard rendering and a second click hides it", () => {

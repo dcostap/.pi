@@ -118,6 +118,39 @@ function countPatch(details: object, patch: string): { added: number; removed: n
 
 type FileChange = { path: string; added: number; removed: number };
 
+function lineCount(text: unknown): number {
+	if (typeof text !== "string" || !text.length) return 0;
+	let lines = text.endsWith("\n") ? 0 : 1;
+	for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) lines++;
+	return lines;
+}
+
+type EditBlock = { oldText?: unknown; newText?: unknown };
+function editCounts(state: Call) {
+	const details = state.result?.details as { patch?: unknown } | undefined;
+	if (details && typeof details.patch === "string") return countPatch(details, details.patch);
+	if (state.result && !state.isPartial) return { added: 0, removed: 0 };
+	const args = state.args as (EditBlock & { edits?: EditBlock[] }) | undefined;
+	let added = 0, removed = 0;
+	for (const edit of Array.isArray(args?.edits) ? args.edits : [args]) {
+		added += lineCount(edit?.newText);
+		removed += lineCount(edit?.oldText);
+	}
+	return { added, removed };
+}
+
+// Completed write rows can redraw many times. Count the same content only once per call.
+const writes = new WeakMap<Component, { content: string; lines: number }>();
+function writeSummary(component: Component): string {
+	const state = call(component);
+	const args = state.args as { path?: unknown; content?: unknown } | undefined;
+	const path = typeof args?.path === "string" ? shortPath(state, oneLine(args.path)) : "";
+	if (state.result?.isError || typeof args?.content !== "string") return path;
+	let cached = writes.get(component);
+	if (cached?.content !== args.content) writes.set(component, cached = { content: args.content, lines: lineCount(args.content) });
+	return `${path} (${cached.lines} ${cached.lines === 1 ? "line" : "lines"})`.trimStart();
+}
+
 /** The files of an apply_patch input, with the lines that it adds and removes. The cache holds one result per call. */
 const patches = new WeakMap<Component, { input: string; files: FileChange[] }>();
 function patchFiles(component: Component): FileChange[] {
@@ -142,7 +175,7 @@ function patchFiles(component: Component): FileChange[] {
 	return cached.files;
 }
 
-/** Each changed file once, in order, with the lines that the successful calls added and removed. */
+/** Count patch input as it streams. A failed call contributes no lines. */
 function changedFiles(components: Component[]): FileChange[] {
 	const files = new Map<string, FileChange>();
 	for (const component of components) {
@@ -151,17 +184,13 @@ function changedFiles(components: Component[]): FileChange[] {
 		if (state.toolName === "apply_patch") {
 			changes = patchFiles(component);
 		} else {
-			// Pi's edit result holds a unified patch.
-			const details = state.result?.details as { patch?: unknown } | undefined;
-			const counts = details && typeof details.patch === "string" ? countPatch(details, details.patch) : { added: 0, removed: 0 };
-			changes = [{ path: summary(state), ...counts }];
+			changes = [{ path: summary(state), ...editCounts(state) }];
 		}
-		const done = state.result && !state.result.isError;
 		for (const change of changes) {
 			if (!change.path) continue;
 			let file = files.get(change.path);
 			if (!file) files.set(change.path, file = { path: change.path, added: 0, removed: 0 });
-			if (!done) continue;
+			if (state.result?.isError) continue;
 			file.added += change.added;
 			file.removed += change.removed;
 		}
@@ -197,6 +226,8 @@ class Header implements Component {
 				}
 				return styled + muted(text.slice(from));
 			});
+		} else if (name === "write") {
+			texts = [muted(row.calls.map(writeSummary).filter(Boolean).join(", "))];
 		} else if (name === "edit" || name === "apply_patch") {
 			texts = [changedFiles(row.calls).map(({ path, added, removed }) => muted(path)
 				+ (added ? ` ${theme.fg("toolDiffAdded", `+${added}`)}` : "")
