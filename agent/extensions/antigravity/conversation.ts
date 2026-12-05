@@ -1,7 +1,7 @@
 // One pi session's link to `agy`: one `agy acp` program and its native conversation.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { getCurrentSystemMessage, getCurrentTools, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -21,7 +21,8 @@ const NO_RESEND =
 const NOT_RECORDED = "Antigravity: the bridge could not record this message on disk, so it did not send it. Check that pi can write to its antigravity folder.";
 const NO_MIRROR =
 	"Antigravity needs pi's agy_action tool, which shows Antigravity's own actions. It is not active in this session (for example because of --tools). Nothing was sent.";
-const SENT_KEPT = 500;
+const SENT_UNREADABLE =
+	"Antigravity: the bridge cannot read its record of the messages it sent in this session, so it does not send more. If you accept that an old message may be sent again, delete the record file";
 const SIGNED_OUT = "Antigravity is signed out. Run `agy` in a terminal to sign in, then retry.";
 
 export type SessionEnv = {
@@ -101,6 +102,13 @@ function toolResultOf(message: any): McpResult {
 	return { content, isError: message.isError === true };
 }
 
+/** Replaces a file in one step, so a crash leaves the old or the new content, never a part. */
+function writeAtomic(path: string, text: string): void {
+	const temp = `${path}.${process.pid}.tmp`;
+	writeFileSync(temp, text);
+	renameSync(temp, path);
+}
+
 /** Notes what `agy` reports: its options and its current model. */
 function report(live: Live, configOptions: unknown): void {
 	if (!Array.isArray(configOptions)) return;
@@ -122,8 +130,12 @@ export class Conversation {
 	private idle: NodeJS.Timeout | undefined;
 	/** The user messages that reached `agy` in this pi session, kept on disk. */
 	private readonly sent = new Set<string>();
+	/** The record on disk exists but cannot be read: sending could repeat a message. */
+	private sentUnreadable = false;
 	/** The current provider call, for pi's stream event hook. */
 	private call: { model: Model<any>; options: SimpleStreamOptions | undefined } | undefined;
+	/** Provider calls in progress. The idle timer waits for them. */
+	private calls = 0;
 
 	constructor(readonly piSessionId: string, private readonly settings: BridgeSettings) {
 		this.server = new ToolServer((name, args) => this.onToolCall(name, args));
@@ -133,6 +145,16 @@ export class Conversation {
 	/** One pi provider call. */
 	async run(model: Model<any>, context: any, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, env: SessionEnv): Promise<void> {
 		clearTimeout(this.idle);
+		this.calls++;
+		try {
+			await this.runCall(model, context, options, stream, env);
+		} finally {
+			this.calls--;
+		}
+	}
+
+	private async runCall(model: Model<any>, context: any, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, env: SessionEnv): Promise<void> {
+		if (this.sentUnreadable) throw new Error(`${SENT_UNREADABLE} (${this.sentFile()})`);
 		this.call = { model, options };
 		const messages: any[] = context.messages.filter((message: any) => message.role !== "system");
 
@@ -146,6 +168,13 @@ export class Conversation {
 			if (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId))) {
 				await options?.onPayload?.({ sessionId: this.live?.conversationId, toolResults: results.map((result) => result.toolCallId) }, model);
 				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)));
+				// A steer is a new prompt: it goes out only on the chosen model.
+				const live = this.live;
+				if (steers.length > 0 && !turn.over && (!live || !live.acp.alive || live.reported !== live.model)) {
+					turn.lost(`Antigravity does not run ${live?.model ?? "the chosen model"} now${live?.reported ? ` (it runs ${live.reported})` : ""}. Your new message was not sent.`);
+					turn.attach(stream, model, options?.signal);
+					return;
+				}
 				if (steers.length > 0 && !this.recordSent(steers)) throw new Error(NOT_RECORDED);
 				for (const steer of steers) turn.send(userBlocks(steer));
 				for (const result of results) turn.deliver(result.toolCallId, toolResultOf(result));
@@ -231,6 +260,9 @@ export class Conversation {
 				blocks = prompt;
 			}
 			if (options?.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
+			// The hooks above can take time, and `agy` can change its model meanwhile.
+			if (this.live !== live || !live.acp.alive) throw new Error("Antigravity stopped before the message went out. Nothing was sent. Send it again.");
+			if (live.reported !== live.model) throw new Error(`Antigravity runs ${live.reported ?? "an unknown model"} instead of ${live.model}. Nothing was sent.`);
 			// Recorded before it goes out: after a crash, these messages are never sent again.
 			if (!this.recordSent(active)) throw new Error(NOT_RECORDED);
 		} catch (error) {
@@ -257,17 +289,23 @@ export class Conversation {
 	/** Closes `agy` after a while without a turn. */
 	armIdle(): void {
 		clearTimeout(this.idle);
-		if (this.turn && !this.turn.over) return;
-		this.idle = setTimeout(() => this.stop(), this.settings.idleMs);
+		if (this.busy()) return;
+		this.idle = setTimeout(() => {
+			if (!this.busy()) this.stop();
+		}, this.settings.idleMs);
 		this.idle.unref?.();
+	}
+
+	private busy(): boolean {
+		return this.calls > 0 || (this.turn !== undefined && !this.turn.over);
 	}
 
 	/** Adds user messages to the session's record of what reached `agy`, on disk first. */
 	private recordSent(messages: any[]): boolean {
-		const keys = [...this.sent, ...messages.map(sentKey)].slice(-SENT_KEPT);
+		const keys = [...new Set([...this.sent, ...messages.map(sentKey)])];
 		try {
 			mkdirSync(this.settings.tipsDir, { recursive: true });
-			writeFileSync(this.sentFile(), JSON.stringify(keys));
+			writeAtomic(this.sentFile(), JSON.stringify(keys));
 		} catch (error) {
 			this.settings.log(`could not record sent messages: ${String(error)}`);
 			return false;
@@ -281,10 +319,21 @@ export class Conversation {
 	}
 
 	private loadSent(): void {
+		let text: string;
 		try {
-			const keys = JSON.parse(readFileSync(this.sentFile(), "utf8"));
-			if (Array.isArray(keys)) for (const key of keys) if (typeof key === "string") this.sent.add(key);
-		} catch {}
+			text = readFileSync(this.sentFile(), "utf8");
+		} catch (error: any) {
+			// No record yet is normal. Any other failure must not look like an empty record.
+			if (error?.code !== "ENOENT") this.sentUnreadable = true;
+			return;
+		}
+		try {
+			const keys = JSON.parse(text);
+			if (!Array.isArray(keys) || !keys.every((key) => typeof key === "string")) throw new Error("not a list of keys");
+			for (const key of keys) this.sent.add(key);
+		} catch {
+			this.sentUnreadable = true;
+		}
 	}
 
 	/** The native action a pi `agy_action` call mirrors, if this conversation's turn has it. */
@@ -349,7 +398,7 @@ export class Conversation {
 	private writeTip(conversationId: string, tip: Tip): boolean {
 		try {
 			mkdirSync(this.settings.tipsDir, { recursive: true });
-			writeFileSync(join(this.settings.tipsDir, hash(conversationId)), JSON.stringify(tip));
+			writeAtomic(join(this.settings.tipsDir, hash(conversationId)), JSON.stringify(tip));
 			return true;
 		} catch (error) {
 			this.settings.log(`could not record the tip of ${conversationId}: ${String(error)}`);

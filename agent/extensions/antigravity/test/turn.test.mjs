@@ -185,7 +185,23 @@ const tests = {
 		await first.done;
 		turn.abort();
 		assert.equal(h.cancelled, 1);
+		assert.equal(h.tips.length, 0, "tipped before agy confirmed the cancel");
+		h.prompts[0].resolve({ stopReason: "cancelled" });
+		await turn.finished;
 		assert.equal(first.final().message.responseId, `agy:conv1:${h.tips[0]}`);
+	},
+
+	async "an abort whose prompt then fails leaves the tip empty"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.text("text", "working");
+		turn.abort();
+		h.prompts[0].reject(new Error("program stopped"));
+		await turn.finished;
+		assert.equal(h.tips.length, 0);
 	},
 };
 

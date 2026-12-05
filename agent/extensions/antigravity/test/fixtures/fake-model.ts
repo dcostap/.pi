@@ -115,17 +115,16 @@ export default function (pi: ExtensionAPI) {
 				{ systemPrompt: "Name it.", messages: [{ role: "user", content: [{ type: "text", text: "ONLY A TITLE" }], timestamp: Date.now() }] },
 				{ sessionId: ctx.sessionManager.getSessionId() },
 			);
-			if (process.env.FAKE_MODEL_LOG) appendFileSync(process.env.FAKE_MODEL_LOG, `${JSON.stringify({ oneoff: answer.stopReason, error: answer.errorMessage })}
-`);
+			if (process.env.FAKE_MODEL_LOG) appendFileSync(process.env.FAKE_MODEL_LOG, `${JSON.stringify({ oneoff: answer.stopReason, error: answer.errorMessage })}\n`);
 		},
 	});
 
 	// What extensions see of each provider request; FAKE_PAYLOAD=replace|invalid changes it.
-	pi.on("before_provider_request", (event: any) => {
-		if (process.env.FAKE_PAYLOAD_LOG) appendFileSync(process.env.FAKE_PAYLOAD_LOG, `${JSON.stringify(event.payload)}
-`);
+	pi.on("before_provider_request", async (event: any) => {
+		if (process.env.FAKE_PAYLOAD_LOG) appendFileSync(process.env.FAKE_PAYLOAD_LOG, `${JSON.stringify(event.payload)}\n`);
 		const payload = event.payload;
 		if (!payload?.prompt) return;
+		if (process.env.FAKE_PAYLOAD === "slow") await new Promise((resolve) => setTimeout(resolve, 3_000));
 		if (process.env.FAKE_PAYLOAD === "replace") return { ...payload, prompt: [{ type: "text", text: "REPLACED" }] };
 		if (process.env.FAKE_PAYLOAD === "invalid") return { ...payload, prompt: "not blocks" };
 	});

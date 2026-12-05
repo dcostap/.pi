@@ -23,6 +23,7 @@ export class AcpConnection {
 	private readonly pending = new Map<number, Pending>();
 	private nextId = 1;
 	private buffer = "";
+	private paused = false;
 	private readonly stderr: string[] = [];
 	private exited = false;
 	private readonly exitPromise: Promise<void>;
@@ -110,42 +111,54 @@ export class AcpConnection {
 
 	private read(chunk: string): void {
 		this.buffer += chunk;
+		if (this.paused) return;
 		let newline = this.buffer.indexOf("\n");
 		while (newline >= 0) {
 			const line = this.buffer.slice(0, newline).trim();
 			this.buffer = this.buffer.slice(newline + 1);
-			if (line) this.dispatch(line);
+			if (line && this.dispatch(line)) {
+				// A response settles a promise, and its callbacks run later. The lines after it
+				// wait for them, so they see the state the response left (a prompt that ended).
+				this.paused = true;
+				setImmediate(() => {
+					this.paused = false;
+					this.read("");
+				});
+				return;
+			}
 			newline = this.buffer.indexOf("\n");
 		}
 	}
 
-	private dispatch(line: string): void {
+	/** Handles one line. Answers whether it was a response to one of our requests. */
+	private dispatch(line: string): boolean {
 		let message: any;
 		try {
 			message = JSON.parse(line);
 		} catch {
-			return;
+			return false;
 		}
-		if (!message || typeof message !== "object" || message.jsonrpc !== "2.0") return;
+		if (!message || typeof message !== "object" || message.jsonrpc !== "2.0") return false;
 		const { id, method } = message;
 		if (typeof method === "string") {
 			if (id === undefined || id === null) {
 				this.onNotification(method, message.params);
-				return;
+				return false;
 			}
 			void this.answer(id, method, message.params);
-			return;
+			return false;
 		}
-		if (typeof id !== "number") return;
+		if (typeof id !== "number") return false;
 		const waiting = this.pending.get(id);
-		if (!waiting) return;
+		if (!waiting) return false;
 		this.pending.delete(id);
 		if (message.error && typeof message.error === "object") {
 			const { code, message: words, data } = message.error;
 			waiting.reject(new AcpError(typeof code === "number" ? code : 0, typeof words === "string" ? words : "Antigravity refused the request.", data));
-			return;
+			return true;
 		}
 		waiting.resolve(message.result);
+		return true;
 	}
 
 	private async answer(id: unknown, method: string, params: unknown): Promise<void> {

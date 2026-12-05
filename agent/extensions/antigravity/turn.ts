@@ -65,6 +65,10 @@ export class Turn {
 	private said = "";
 	private ending = false;
 	private closed = false;
+	/** After an abort: the tip to publish once `agy` confirms that its prompts stopped. */
+	private tipAfterCancel: string | undefined;
+	/** The program stopped: the native conversation may hold more than pi recorded. */
+	private noTip = false;
 	private settleFinished!: () => void;
 	/** Resolves once the turn is over in pi and `agy` answered every prompt (or stopped). */
 	readonly finished: Promise<void>;
@@ -155,7 +159,14 @@ export class Turn {
 		if (--this.outstanding > 0) return;
 		// `agy` answered every prompt: an action it never reported done will not finish now.
 		this.releaseActions("Antigravity ended the turn without reporting this action's result. It may or may not have run.");
-		if (this.closed) return this.maybeFinished();
+		if (this.closed) {
+			// A cancel that `agy` confirmed: the branch may continue the conversation. A
+			// prompt that failed (the program stopped) leaves the tip empty.
+			const tip = this.tipAfterCancel;
+			this.tipAfterCancel = undefined;
+			if (tip !== undefined && !this.noTip && this.outcomes.every((outcome) => outcome.error === undefined)) this.host.tip(tip);
+			return this.maybeFinished();
+		}
 		if (this.ending) return;
 		this.ending = true;
 		// A steer ends the earlier prompt at once, without usage. The newest prompt decides:
@@ -292,9 +303,12 @@ export class Turn {
 		this.host.log("abort");
 		this.host.cancel();
 		this.close();
-		this.finish("aborted", "Operation aborted");
-		// Stopped between two messages: the branch ends with the last one pi received.
-		this.host.tip(this.recorded);
+		this.tipAfterCancel = undefined;
+		this.finish("aborted", "Operation aborted", false);
+		// Stopped between two messages: the branch ends with the last one pi received. It
+		// may continue the conversation only once `agy` stopped too.
+		if (this.outstanding > 0) this.tipAfterCancel = this.recorded;
+		else if (!this.noTip) this.host.tip(this.recorded);
 		const timer = setTimeout(() => {
 			if (this.outstanding > 0) {
 				this.host.log("cancel unanswered: stopping the program");
@@ -309,6 +323,7 @@ export class Turn {
 	lost(reason: string): void {
 		if (this.closed) return;
 		const message = `${reason} The turn ended early. Some of its actions may have run, so check the result. Nothing was sent again.`;
+		this.noTip = true;
 		this.queue = this.queue.filter((item) => item.type === "text" || item.type === "thinking");
 		this.releaseActions("Antigravity stopped before this action finished. It may or may not have run.");
 		this.push({ type: "fail", reason: "error", message });
@@ -410,7 +425,7 @@ export class Turn {
 	}
 
 	/** Ends the current pi message. Only the turn's last message carries `agy`'s usage. */
-	private finish(reason: "stop" | "length" | "toolUse" | "error" | "aborted", errorMessage?: string): void {
+	private finish(reason: "stop" | "length" | "toolUse" | "error" | "aborted", errorMessage?: string, publishTip = true): void {
 		const stream = this.stream;
 		if (!stream) return;
 		this.closeBlock();
@@ -424,7 +439,7 @@ export class Turn {
 		this.recorded = this.token;
 		// Mid-turn the tip stays invalid: a crash now must not resume a conversation
 		// that holds more than the session recorded.
-		if (reason !== "toolUse") this.host.tip(this.token);
+		if (reason !== "toolUse" && publishTip && !this.noTip) this.host.tip(this.token);
 		if (reason === "error" || reason === "aborted") stream.push({ type: "error", reason, error: this.output });
 		else {
 			this.start(stream);

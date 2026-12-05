@@ -672,6 +672,85 @@ ${guide.slice(0, 300)}`);
 		assert.equal(prompts(invalid).length, 0);
 	},
 
+	async "a model change while a hook waits stops the prompt before it goes out"() {
+		const w = world("hookmodel", [{ match: "^one$", steps: [{ text: "ok" }, { afterEnd: { delayMs: 1_000, switchModel: "claude-x" } }] }, answer("two")]);
+		await withPi(w, { envMore: { FAKE_PAYLOAD: "slow" } }, async (pi) => {
+			await pi.prompt("one", { timeoutMs: 30_000 });
+			await pi.prompt("two", { timeoutMs: 30_000 });
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /runs claude-x instead of gemini-4-hydrogen/);
+		});
+		assert.deepEqual(prompts(w).map(lastBlock), ["one"]);
+	},
+
+	async "a steer never goes out after agy changed its model"() {
+		const w = world("steermodel", [{ match: "^go$", steps: [{ mcp: { tool: "slow_tool", args: { ms: 2_000 } } }, { text: "done" }, { afterEnd: { delayMs: 100, switchModel: "claude-x" } }] }]);
+		await withPi(w, { envMore: { AGY_BRIDGE_RELAY_MS: "300" } }, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "go" });
+			await waitFor(() => readJsonl(w.agyLog).some((entry) => entry.event === "unrequested"), 10_000, "the model change");
+			assert.equal((await pi.command({ type: "steer", message: "EXTRA" })).success, true);
+			await pi.waitEvent((event) => event.type === "agent_end", { from, timeoutMs: 20_000 });
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /claude-x/);
+		});
+		assert.ok(!prompts(w).some((entry) => promptTexts(entry).includes("EXTRA")), "the steer reached claude-x");
+	},
+
+	async "a permission request in the same chunk as the prompt's answer is cancelled"() {
+		const w = world("samechunk", [{ match: "^go$", steps: [{ text: "done" }, { afterEnd: { sameChunk: true } }] }]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("go");
+			const permission = await waitFor(() => readJsonl(w.agyLog).find((entry) => entry.event === "permission"), 5_000, "the permission answer");
+			assert.equal(permission.outcome.outcome, "cancelled");
+		});
+	},
+
+	async "an unreadable record of sent messages stops sending"() {
+		const w = world("sentrecord", [answer("A"), answer("B")]);
+		let file;
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A");
+			file = (await pi.state()).sessionFile;
+		});
+		const records = readdirSync(join(w.root, "tips")).filter((name) => name.startsWith("sent-"));
+		assert.equal(records.length, 1);
+		writeFileSync(join(w.root, "tips", records[0]), '["half');
+		await withPi(w, { session: file }, async (pi) => {
+			await pi.prompt("B");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /cannot read its record/);
+		});
+		assert.deepEqual(prompts(w).map(lastBlock), ["A"]);
+	},
+
+	async "after an abort, the conversation resumes only once agy confirmed the stop"() {
+		const w = world("aborttip", [answer("A"), { match: "^hang$", steps: [{ text: "working" }, { waitForCancel: true }] }, answer("C")], { cancelDelayMs: 7_000 });
+		const pi = new Pi(w);
+		await pi.prompt("A");
+		const file = (await pi.state()).sessionFile;
+		const from = pi.events.length;
+		await pi.command({ type: "prompt", message: "hang" });
+		await pi.waitEvent((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta", { from });
+		await pi.command({ type: "abort" });
+		await pi.waitEvent((event) => event.type === "agent_end", { from });
+		await pi.kill();
+		await withPi(w, { session: file }, async (next) => {
+			await next.prompt("C", { timeoutMs: 30_000 });
+		});
+		assert.equal(agyReceived(w, "session/resume").length, 0, "resumed a conversation whose cancel was not confirmed");
+	},
+
+	async "the stopped turn's idle timer never stops the next turn"() {
+		const w = world("idlerace", [{ match: "^hang$", steps: [{ text: "working" }, { waitForCancel: true }] }, { match: "^B$", steps: [{ waitMs: 1_500 }, { text: "B done" }] }], { cancelDelayMs: 750 });
+		await withPi(w, { envMore: { AGY_BRIDGE_IDLE_MS: "500" } }, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "hang" });
+			await pi.waitEvent((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta", { from });
+			await pi.command({ type: "abort" });
+			await pi.prompt("B", { timeoutMs: 30_000 });
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "stop", last.errorMessage);
+		});
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");

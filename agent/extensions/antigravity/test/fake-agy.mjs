@@ -14,6 +14,7 @@
 //   { "switchModel": "claude-x" } reports a model change
 //   { "rejectNextSteer": true }  the next steer prompt is refused
 //   { "afterEnd": { "delayMs": 200 } } sends text on its own after the turn ends
+//   { "afterEnd": { "sameChunk": true } } writes the answer and a permission request at once
 // Conversations persist as files in FAKE_AGY_STATE, so session/resume works across runs.
 
 import { randomUUID } from "node:crypto";
@@ -172,6 +173,19 @@ async function runPrompt(id, params) {
 	}
 	running = undefined;
 	const answerId = turn.promptIds[turn.promptIds.length - 1];
+	// The answer and a permission request in one write, as one stdout chunk.
+	if (turn.afterEnd?.sameChunk) {
+		const line = (message) => `${JSON.stringify({ jsonrpc: "2.0", ...message })}\n`;
+		const permissionId = nextId++;
+		const answered = new Promise((resolve) => waiting.set(permissionId, resolve));
+		process.stdout.write(
+			line({ id: answerId, result: { stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } } }) +
+				line({ id: permissionId, method: "session/request_permission", params: { sessionId, toolCall: { toolCallId: "idle_call", title: "Run on idle", status: "pending" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }] } }),
+		);
+		const permission = await answered;
+		record({ event: "permission", toolCallId: "idle_call", outcome: permission?.outcome });
+		return;
+	}
 	if (turn.cancelled) send({ id: answerId, result: { stopReason: "cancelled" } });
 	else if (rule.noUsage) send({ id: answerId, result: { stopReason: rule.stop ?? "end_turn" } });
 	else send({ id: answerId, result: { stopReason: rule.stop ?? "end_turn", usage: rule.usage ?? { inputTokens: 1000, outputTokens: 50, cachedReadTokens: 800, cachedWriteTokens: 0, thoughtTokens: 10, totalTokens: 1050 } } });
