@@ -179,6 +179,12 @@ async function runPrompt(id, params) {
 	if (turn.afterEnd) {
 		await sleep(turn.afterEnd.delayMs ?? 200);
 		record({ event: "unrequested" });
+		if (turn.afterEnd.switchModel) {
+			const session = sessions.get(sessionId);
+			session.model = turn.afterEnd.switchModel;
+			notify(sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(session) });
+			return;
+		}
 		if (turn.afterEnd.permission) {
 			const permission = await request("session/request_permission", { sessionId, toolCall: { toolCallId: "idle_call", title: "Run on idle", status: "pending" }, options: [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "always", name: "Always allow", kind: "allow_always" }] });
 			record({ event: "permission", toolCallId: "idle_call", outcome: permission?.outcome });
@@ -221,7 +227,10 @@ async function handle(message) {
 			if (!session) return send({ id, error: { code: -32602, message: "no session" } });
 			if (script.configDelayMs && params.configId === "thought_level") await sleep(script.configDelayMs);
 			if (params.configId === "model") session.model = script.forceModel ?? params.value;
-			if (params.configId === "thought_level") session.thought = params.value;
+			if (params.configId === "thought_level") {
+				session.thought = params.value;
+				if (script.thoughtSwitchesModel) session.model = script.thoughtSwitchesModel;
+			}
 			saveSession(params.sessionId, session);
 			return send({ id, result: { configOptions: configOptions(session) } });
 		}
@@ -229,8 +238,11 @@ async function handle(message) {
 			return runPrompt(id, params);
 		case "session/cancel":
 			if (running && running.sessionId === params.sessionId) {
-				running.cancelled = true;
-				running.onCancel?.();
+				const turn = running;
+				// A slow program acknowledges the cancel late.
+				if (script.cancelDelayMs) await sleep(script.cancelDelayMs);
+				turn.cancelled = true;
+				turn.onCancel?.();
 			}
 			return;
 		default:
@@ -251,4 +263,4 @@ process.stdin.on("data", (chunk) => {
 	}
 });
 process.stdin.on("end", () => process.exit(0));
-record({ event: "start", argv: process.argv.slice(2) });
+record({ event: "start", argv: process.argv.slice(2), envKeys: Object.keys(process.env) });

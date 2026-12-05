@@ -383,7 +383,7 @@ const tests = {
 		await withPi(w, {}, async (pi) => {
 			await pi.prompt("A");
 			const tips = join(w.root, "tips");
-			for (const name of readdirSync(tips)) chmodSync(join(tips, name), 0o444);
+			for (const name of readdirSync(tips).filter((file) => /^[0-9a-f]{24}$/.test(file))) chmodSync(join(tips, name), 0o444);
 			await pi.prompt("B");
 			assert.equal(agyReceived(w, "session/new").length, 2);
 			assert.match(promptTexts(prompts(w).at(-1))[0], /answer A/);
@@ -548,6 +548,128 @@ ${guide.slice(0, 300)}`);
 		assert.notEqual(c.params.sessionId, prompts(w)[0].params.sessionId);
 		assert.match(promptTexts(c)[0], /Earlier conversation/);
 		assert.equal(lastBlock(c), "C");
+	},
+
+	async "a one-off call with the session's id never reaches agy"() {
+		const w = world("oneoff", [answer("hi")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("hi");
+			await pi.prompt("/test-oneoff");
+			const result = await waitFor(() => readJsonl(w.modelLog).find((entry) => entry.oneoff), 10_000, "the one-off answer");
+			assert.equal(result.oneoff, "error");
+			assert.match(result.error, /only as the session's agent/);
+		});
+		assert.deepEqual(prompts(w).map(lastBlock), ["hi"]);
+	},
+
+	async "pi's retry after a tool result never sends the turn again"() {
+		const w = world("retrytool", [{ match: "^work$", noUsage: true, steps: [{ native: { name: "view_file", output: "x" } }, { text: "Error: 429 RESOURCE_EXHAUSTED" }] }, answer("next")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("work", { timeoutMs: 60_000 });
+			await sleep(3_000);
+			assert.equal(prompts(w).length, 1, "agy got another prompt");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "error");
+			await pi.prompt("next");
+			assert.deepEqual(prompts(w).map(lastBlock), ["work", "next"]);
+		});
+	},
+
+	async "after a crash, the message agy already got goes back only as history"() {
+		const w = world("crashreplay", [answer("A"), { match: "^slow$", steps: [{ text: "started" }, { waitMs: 4_000 }] }, answer("C")]);
+		const pi = new Pi(w);
+		await pi.prompt("A");
+		const file = (await pi.state()).sessionFile;
+		await pi.command({ type: "prompt", message: "slow" });
+		await waitFor(() => prompts(w).length === 2, 10_000, "the second prompt");
+		await pi.kill();
+		await withPi(w, { session: file }, async (next) => {
+			await next.prompt("C", { timeoutMs: 60_000 });
+		});
+		const c = prompts(w).at(-1);
+		const [handoff, ...rest] = promptTexts(c);
+		assert.deepEqual(rest, ["C"], "slow went out again as an instruction");
+		assert.match(handoff, /slow[\s\S]*result is unknown/);
+		assert.equal(prompts(w).filter((entry) => lastBlock(entry) === "slow").length, 1);
+	},
+
+	async "no permission or tool call counts once agy's prompt is over, even while pi still drains it"() {
+		const w = world("drain", [{ match: "^go$", steps: [{ mcp: { tool: "slow_tool", args: { ms: 1_500 } } }, { text: "done" }, { afterEnd: { delayMs: 100, permission: true } }] }]);
+		await withPi(w, { envMore: { AGY_BRIDGE_RELAY_MS: "300" } }, async (pi) => {
+			await pi.prompt("go");
+			const permission = await waitFor(() => readJsonl(w.agyLog).find((entry) => entry.event === "permission"), 5_000, "the permission answer");
+			assert.equal(permission.outcome.outcome, "cancelled");
+		});
+	},
+
+	async "a new message right after an abort waits for agy to settle and never becomes a steer"() {
+		const w = world("abortsteer", [{ match: "^hang$", steps: [{ text: "working" }, { waitForCancel: true }] }, answer("B")], { cancelDelayMs: 1_500 });
+		await withPi(w, {}, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "hang" });
+			await pi.waitEvent((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta", { from });
+			await pi.command({ type: "abort" });
+			await pi.prompt("B", { timeoutMs: 60_000 });
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+		assert.equal(readJsonl(w.agyLog).filter((entry) => entry.event === "steer").length, 0, "B joined the aborted turn");
+		assert.deepEqual(prompts(w).map(lastBlock), ["hang", "B"]);
+	},
+
+	async "the model is checked after every setting and after updates between turns"() {
+		const thought = world("thoughtmodel", [answer("hi")], { thoughtSwitchesModel: "claude-x" });
+		await withPi(thought, {}, async (pi) => {
+			await pi.prompt("hi");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /runs claude-x instead of gemini-4-hydrogen/);
+		});
+		assert.equal(prompts(thought).length, 0);
+		const idle = world("idlemodel", [{ match: "^one$", steps: [{ text: "ok" }, { afterEnd: { delayMs: 100, switchModel: "claude-x" } }] }, answer("two")]);
+		await withPi(idle, {}, async (pi) => {
+			await pi.prompt("one");
+			await sleep(500);
+			await pi.prompt("two");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+		const modelSets = agyReceived(idle, "session/set_config_option").filter((entry) => entry.params.configId === "model");
+		assert.equal(modelSets.length, 2, "the bridge trusted its old model check");
+	},
+
+	async "agy gets no Google or OAuth variables, and keeps the others"() {
+		const w = world("env", [answer("hi")]);
+		await withPi(w, { envMore: { CLOUDSDK_AUTH_ACCESS_TOKEN: "x", GOOGLE_OAUTH_ACCESS_TOKEN: "x", MY_OAUTH_TOKEN: "x", GEMINI_API_KEY: "x", MY_TOOL_HOME: "kept" } }, async (pi) => {
+			await pi.prompt("hi");
+		});
+		const keys = readJsonl(w.agyLog).find((entry) => entry.event === "start").envKeys;
+		for (const name of ["CLOUDSDK_AUTH_ACCESS_TOKEN", "GOOGLE_OAUTH_ACCESS_TOKEN", "MY_OAUTH_TOKEN", "GEMINI_API_KEY"]) assert.ok(!keys.includes(name), `${name} reached agy`);
+		assert.ok(keys.includes("MY_TOOL_HOME"));
+	},
+
+	async "without the agy_action tool the turn fails before anything is sent"() {
+		const w = world("notools", [answer("hi")]);
+		await withPi(w, { args: ["--tools", "read"] }, async (pi) => {
+			await pi.prompt("hi");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /needs pi's agy_action tool/);
+		});
+		assert.equal(prompts(w).length, 0);
+	},
+
+	async "extensions see each request and may replace the prompt with valid blocks"() {
+		const w = world("payload", [answer("hi"), { match: "^REPLACED$", steps: [{ text: "replaced ok" }] }]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("hi");
+		});
+		const seen = readJsonl(w.payloadLog);
+		assert.deepEqual(seen.at(-1).prompt.map((block) => block.text), ["hi"]);
+		const replaced = world("payload2", [{ match: "^REPLACED$", steps: [{ text: "replaced ok" }] }]);
+		await withPi(replaced, { envMore: { FAKE_PAYLOAD: "replace" } }, async (pi) => {
+			await pi.prompt("hi");
+			assert.match(textOf(lastAssistant(await pi.messages()).content), /replaced ok/);
+		});
+		const invalid = world("payload3", [answer("hi")]);
+		await withPi(invalid, { envMore: { FAKE_PAYLOAD: "invalid" } }, async (pi) => {
+			await pi.prompt("hi");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /cannot send/);
+		});
+		assert.equal(prompts(invalid).length, 0);
 	},
 
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {

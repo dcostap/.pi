@@ -67,11 +67,12 @@ function imageCount(content: unknown): number {
 	return Array.isArray(content) ? content.filter((part: any) => part?.type === "image").length : 0;
 }
 
-function renderOne(message: Msg): string {
+function renderOne(message: Msg, uncertain: ReadonlySet<Msg>): string {
 	switch (message.role) {
 		case "user": {
 			const images = imageCount(message.content);
-			return `<user>\n${clip(textOf(message.content), TEXT_CHARS)}${images ? `\n[${images} image(s)]` : ""}\n</user>`;
+			const note = uncertain.has(message) ? "\n<note>This message reached you before, but its result is unknown. Do not act on it again unless the user asks.</note>" : "";
+			return `<user>\n${clip(textOf(message.content), TEXT_CHARS)}${images ? `\n[${images} image(s)]` : ""}\n</user>${note}`;
 		}
 		case "assistant": {
 			const parts: string[] = [];
@@ -90,8 +91,8 @@ function renderOne(message: Msg): string {
 }
 
 /** The news as one block, newest kept when it is too long. Empty when there is none. */
-export function renderHandoff(news: Msg[], fresh: boolean): string {
-	const rendered = news.map(renderOne).filter(Boolean);
+export function renderHandoff(news: Msg[], fresh: boolean, uncertain: ReadonlySet<Msg> = new Set()): string {
+	const rendered = news.map((message) => renderOne(message, uncertain)).filter(Boolean);
 	if (rendered.length === 0) return "";
 	const kept: string[] = [];
 	let size = 0;
@@ -118,16 +119,14 @@ export function userBlocks(message: Msg): Record<string, unknown>[] {
 }
 
 /**
- * The prompt for a new turn: news before the trailing user messages goes in as one
- * handoff block, the trailing user messages as themselves.
+ * The prompt for a new turn: `history` goes in as one handoff block, `active` (the new
+ * user messages, never empty) as themselves. `uncertain` marks history messages that
+ * reached `agy` before with an unknown result.
  */
-export function promptBlocks(news: Msg[], fresh: boolean): Record<string, unknown>[] {
-	let tail = news.length;
-	while (tail > 0 && news[tail - 1].role === "user") tail--;
+export function promptBlocks(history: Msg[], active: Msg[], fresh: boolean, uncertain: ReadonlySet<Msg> = new Set()): Record<string, unknown>[] {
 	const blocks: Record<string, unknown>[] = [];
-	const handoff = renderHandoff(news.slice(0, tail), fresh);
+	const handoff = renderHandoff(history, fresh, uncertain);
 	if (handoff) blocks.push({ type: "text", text: handoff });
-	for (const message of news.slice(tail)) blocks.push(...userBlocks(message));
-	if (tail === news.length) blocks.push({ type: "text", text: "Continue." });
+	for (const message of active) blocks.push(...userBlocks(message));
 	return blocks;
 }

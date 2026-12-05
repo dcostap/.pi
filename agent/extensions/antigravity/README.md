@@ -24,15 +24,17 @@ This extension shows two Gemini models of your Google AI plan as pi models: `ant
 
 These rules come from our reading of the [Antigravity terms](https://antigravity.google/terms) (section 6, as of 2026-12-05) and from public reports of bans. Google has not reviewed or approved this extension, so the rules lower the risk but cannot remove it.
 
-- It runs the unmodified `agy` binary. It never reads or forwards your sign-in and never calls Google.
+- It runs the unmodified `agy` binary. It never reads or forwards your sign-in and never calls Google. `agy` starts without Google, Gemini or gcloud variables and without variables named like an OAuth token, so it uses only your own sign-in. Other variables stay, so `agy`'s terminal finds your tools.
 - It uses Gemini models only. If `agy` moves a running turn to any model other than the one you chose (another Gemini model too), the bridge stops the turn.
-- It does not use `agy` for one-off requests (summaries, compaction, titles). The terms do not allow use of the harness as a "raw model proxy" or "inference backend". Set `/compaction-model` to a model from another provider.
-- It never sends a turn twice. pi retries some failed turns on its own. The bridge refuses such a retry when the turn already reached `agy`, because the first attempt may have run.
+- It does not use `agy` for one-off requests (summaries, compaction, titles). The terms do not allow use of the harness as a "raw model proxy" or "inference backend". The bridge accepts only a call that pi's agent loop prepared for an Antigravity model, once. To compact, switch to a model from another provider.
+- It never sends a message twice. Each `agy` turn needs a new user message. pi retries some failed turns on its own, also after a tool result. The bridge refuses these retries, because the first attempt may have run. The bridge records each message on disk before it sends it. After a crash, a message that already reached `agy` goes back only as history, marked with an unknown result.
+- It needs the hidden `agy_action` tool. If it is not active (for example with `--tools`), the turn fails before anything is sent.
+- Extensions see each request in `before_provider_request` and may replace the prompt blocks. A replacement that is not a list of text or image blocks stops the turn before anything is sent.
 - It stops work that `agy` starts on its own between turns, such as the idle check-in of `agy` 1.5.22–1.5.24. It also closes `agy` after 10 minutes without a turn.
 
 ## Permissions
 
-`agy` asks before some native actions. The bridge grants a one-time permission only inside a running turn that you started, in the same conversation. It never grants a persistent permission ("always allow"), and it cancels every request outside a running turn.
+`agy` asks before some native actions. The bridge grants a one-time permission only inside a running turn that you started, in the same conversation. It never grants a persistent permission ("always allow"). It cancels every request when `agy` works on no prompt, also while pi still shows the end of the last answer.
 
 Limit: native `agy` actions (file edits, terminal commands, searches) run under `agy`'s own rules, not pi's. pi extensions that check or block pi tools (for example a `tool_call` hook that blocks some `bash` commands, or a sandbox) do not see these actions. pi shows them only as `agy_action` rows after they start. Do not use this provider where pi's tool gates must apply. pi tools that `agy` calls over MCP still go through pi's normal tool path.
 
@@ -46,6 +48,7 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 - **Changed instructions or folder:** a live check showed that `agy` keeps a conversation's earlier appended guide after a resume, next to the new one. So when the guide or the working folder changes (an extension section goes away, for example), the bridge starts a new conversation with the branch's history. The tip file stores the identity of the instructions, so this also works after a pi restart. A change of tools alone resumes, because `agy` replaces the tool list on resume.
 - **Rewind, fork or reload onto an older branch:** the tip does not match. The bridge starts a new conversation and gives it the branch's history as a capped handoff block.
 - **Crash:** the bridge claims the tip (writes it empty) before it sends a turn. After a crash mid-turn, the next turn starts fresh.
+- **Abort, then a new message:** the bridge waits for `agy` to stop the old prompt (up to 12 seconds), else it restarts `agy`. So the new message never joins the stopped turn.
 - **Two pi processes on one session:** the claim makes the second process start fresh. The check and the claim are not one atomic step, so there is a very short race window. pi's own session file has the same single-writer limit.
 - **Switch away from Antigravity:** the transcript holds real tool calls and results, so another model continues normally.
 - **Switch back:** the messages that `agy` did not see go to it once, as a handoff block before your new message.

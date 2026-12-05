@@ -18,10 +18,16 @@ const OPEN_WAIT_MS = 120_000;
 // it twice, so the bridge refuses it. This text matches none of pi's retry patterns.
 const NO_RESEND =
 	"Antigravity: pi tried to send this turn again after it failed. The bridge does not send a turn twice, because the first attempt may have run. Send a new message to continue.";
+const NOT_RECORDED = "Antigravity: the bridge could not record this message on disk, so it did not send it. Check that pi can write to its antigravity folder.";
+const NO_MIRROR =
+	"Antigravity needs pi's agy_action tool, which shows Antigravity's own actions. It is not active in this session (for example because of --tools). Nothing was sent.";
+const SENT_KEPT = 500;
 const SIGNED_OUT = "Antigravity is signed out. Run `agy` in a terminal to sign in, then retry.";
 
 export type SessionEnv = {
 	cwd: string;
+	/** Whether the hidden agy_action tool is active. */
+	mirror?: boolean;
 	notify?: (text: string, kind: "info" | "warning" | "error") => void;
 };
 
@@ -42,6 +48,9 @@ type Live = {
 	instructionsKey: string;
 	/** The config options `agy` reported last: the model catalog and the thinking levels. */
 	options?: unknown;
+	/** The model `agy` reported last, from any answer or update, also between turns. */
+	reported?: string;
+	/** The model this bridge chose and confirmed. */
 	model?: string;
 	thinking?: string;
 };
@@ -67,13 +76,16 @@ function hash(text: string): string {
 	return createHash("sha256").update(text).digest("hex").slice(0, 24);
 }
 
-/** The env `agy` runs with: no Gemini or Google keys, so it uses the person's own sign-in. */
-function agyEnv(): NodeJS.ProcessEnv {
+/**
+ * The env `agy` runs with. Google, Gemini and gcloud variables, and anything named like an
+ * OAuth token, stay out: `agy` must use the person's own sign-in, and no other credential.
+ * The rest stays, because `agy`'s terminal runs the person's tools like pi's bash does.
+ */
+const CREDENTIAL_NAMES = /(^|_)(GEMINI|GOOGLE|GCLOUD|CLOUDSDK|GCP|GCE|FIREBASE|BOTO)(_|$)|OAUTH/i;
+
+export function agyEnv(): NodeJS.ProcessEnv {
 	const env: NodeJS.ProcessEnv = {};
-	for (const [key, value] of Object.entries(process.env)) {
-		if (/^(GEMINI_API_KEY|GOOGLE_API_KEY|GOOGLE_GENAI_USE_VERTEXAI|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT|GOOGLE_CLOUD_LOCATION)$/i.test(key)) continue;
-		env[key] = value;
-	}
+	for (const [key, value] of Object.entries(process.env)) if (!CREDENTIAL_NAMES.test(key)) env[key] = value;
 	return env;
 }
 
@@ -89,6 +101,14 @@ function toolResultOf(message: any): McpResult {
 	return { content, isError: message.isError === true };
 }
 
+/** Notes what `agy` reports: its options and its current model. */
+function report(live: Live, configOptions: unknown): void {
+	if (!Array.isArray(configOptions)) return;
+	live.options = configOptions;
+	const current = currentModelOf(configOptions);
+	if (current) live.reported = current;
+}
+
 function currentModelOf(options: unknown): string | undefined {
 	if (!Array.isArray(options)) return undefined;
 	const option = options.find((item: any) => item?.category === "model" || item?.id === "model");
@@ -97,20 +117,23 @@ function currentModelOf(options: unknown): string | undefined {
 
 export class Conversation {
 	private live: Live | undefined;
-	private starting: Promise<Live> | undefined;
 	turn: Turn | undefined;
 	private readonly server: ToolServer;
 	private idle: NodeJS.Timeout | undefined;
-	/** The user messages this conversation already gave `agy`. */
+	/** The user messages that reached `agy` in this pi session, kept on disk. */
 	private readonly sent = new Set<string>();
+	/** The current provider call, for pi's stream event hook. */
+	private call: { model: Model<any>; options: SimpleStreamOptions | undefined } | undefined;
 
 	constructor(readonly piSessionId: string, private readonly settings: BridgeSettings) {
 		this.server = new ToolServer((name, args) => this.onToolCall(name, args));
+		this.loadSent();
 	}
 
 	/** One pi provider call. */
 	async run(model: Model<any>, context: any, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, env: SessionEnv): Promise<void> {
 		clearTimeout(this.idle);
+		this.call = { model, options };
 		const messages: any[] = context.messages.filter((message: any) => message.role !== "system");
 
 		// pi's results for this turn's tool calls: hand them to `agy` and go on streaming.
@@ -121,26 +144,40 @@ export class Conversation {
 			const results: any[] = [];
 			for (let i = last; i >= 0 && messages[i].role === "toolResult"; i--) results.unshift(messages[i]);
 			if (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId))) {
-				for (const steer of messages.slice(last + 1)) {
-					this.sent.add(sentKey(steer));
-					turn.send(userBlocks(steer));
-				}
+				await options?.onPayload?.({ sessionId: this.live?.conversationId, toolResults: results.map((result) => result.toolCallId) }, model);
+				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)));
+				if (steers.length > 0 && !this.recordSent(steers)) throw new Error(NOT_RECORDED);
+				for (const steer of steers) turn.send(userBlocks(steer));
 				for (const result of results) turn.deliver(result.toolCallId, toolResultOf(result));
 				turn.attach(stream, model, options?.signal);
 				return;
 			}
 			this.settings.log("a new turn replaces an unfinished one");
 			turn.abort();
+		}
+		// A stopped turn may still have a prompt in `agy`. A new prompt now would join it as
+		// a steer, so wait for `agy` to settle it, or start a new program.
+		if (turn?.nativeActive) {
 			await Promise.race([turn.finished, new Promise((resolve) => setTimeout(resolve, 12_000))]);
+			if (turn.nativeActive) {
+				this.settings.log("the stopped turn did not settle; restarting the program");
+				this.kill();
+			}
 		}
 
+		// A new `agy` turn needs a new user message. pi's own retries (also after a tool
+		// result) and crashed turns bring none; a message that reached `agy` before goes in
+		// as history with an unknown result, never as a new instruction.
 		let tail = messages.length;
 		while (tail > 0 && messages[tail - 1].role === "user") tail--;
-		const asking = messages.slice(tail);
-		if (asking.length > 0 && asking.every((message) => this.sent.has(sentKey(message)))) {
-			this.settings.log("refused a resend of a turn that already reached agy");
+		const trailing = messages.slice(tail);
+		const active = trailing.filter((message) => !this.sent.has(sentKey(message)));
+		if (active.length === 0) {
+			this.settings.log(trailing.length > 0 ? "refused a resend of a turn that already reached agy" : "refused a call with no new user message");
 			throw new Error(NO_RESEND);
 		}
+		const uncertain = new Set(trailing.filter((message) => this.sent.has(sentKey(message))));
+		if (env.mirror === false) throw new Error(NO_MIRROR);
 
 		const systemMessage = getCurrentSystemMessage(context.messages);
 		const guide = composeGuide(systemMessage);
@@ -175,12 +212,27 @@ export class Conversation {
 		let live: Live;
 		let known: boolean;
 		let thinking: string | undefined;
+		let blocks: Record<string, unknown>[];
 		try {
 			const opened = await this.ensureLive(setupKey, instructionsKey, guide, tools, env.cwd, link.conversationId);
 			live = opened.live;
 			known = opened.resumed && link.conversationId === live.conversationId;
 			thinking = await this.configure(live, model, options);
+			const news = known ? messages.slice(link.seenThrough + 1) : messages;
+			const history = news.filter((message) => !active.includes(message));
+			blocks = promptBlocks(history, active, !known, uncertain);
+			// Extensions see the request, as with any provider, and may replace its prompt.
+			const replaced: any = await options?.onPayload?.({ sessionId: live.conversationId, prompt: blocks }, model);
+			if (replaced !== undefined) {
+				const prompt = replaced?.prompt;
+				if (!Array.isArray(prompt) || prompt.length === 0 || !prompt.every((block: any) => block?.type === "text" || block?.type === "image")) {
+					throw new Error("An extension changed the Antigravity request into one the bridge cannot send. Nothing was sent.");
+				}
+				blocks = prompt;
+			}
 			if (options?.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
+			// Recorded before it goes out: after a crash, these messages are never sent again.
+			if (!this.recordSent(active)) throw new Error(NOT_RECORDED);
 		} catch (error) {
 			// Nothing reached `agy` yet: give the claim back.
 			if (link.conversationId && link.token) this.writeTip(link.conversationId, { token: link.token, instructions: instructionsKey });
@@ -189,19 +241,50 @@ export class Conversation {
 		if (link.conversationId && !known) {
 			env.notify?.("Antigravity: started a new conversation and handed it this session's history.", "info");
 		}
-		const news = known ? messages.slice(link.seenThrough + 1) : messages;
 
 		const next = new Turn(this.turnHost(live), model);
 		next.thinkingLevel = thinking;
 		this.turn = next;
 		next.attach(stream, model, options?.signal);
-		for (const message of asking) this.sent.add(sentKey(message));
-		next.send(promptBlocks(news, !known));
+		next.send(blocks);
 		void next.finished.then(() => {
-			if (this.turn === next) this.turn = undefined;
-			this.idle = setTimeout(() => this.stop(), this.settings.idleMs);
-			this.idle.unref?.();
+			if (this.turn !== next) return;
+			this.turn = undefined;
+			this.armIdle();
 		});
+	}
+
+	/** Closes `agy` after a while without a turn. */
+	armIdle(): void {
+		clearTimeout(this.idle);
+		if (this.turn && !this.turn.over) return;
+		this.idle = setTimeout(() => this.stop(), this.settings.idleMs);
+		this.idle.unref?.();
+	}
+
+	/** Adds user messages to the session's record of what reached `agy`, on disk first. */
+	private recordSent(messages: any[]): boolean {
+		const keys = [...this.sent, ...messages.map(sentKey)].slice(-SENT_KEPT);
+		try {
+			mkdirSync(this.settings.tipsDir, { recursive: true });
+			writeFileSync(this.sentFile(), JSON.stringify(keys));
+		} catch (error) {
+			this.settings.log(`could not record sent messages: ${String(error)}`);
+			return false;
+		}
+		for (const key of keys) this.sent.add(key);
+		return true;
+	}
+
+	private sentFile(): string {
+		return join(this.settings.tipsDir, `sent-${hash(this.piSessionId)}.json`);
+	}
+
+	private loadSent(): void {
+		try {
+			const keys = JSON.parse(readFileSync(this.sentFile(), "utf8"));
+			if (Array.isArray(keys)) for (const key of keys) if (typeof key === "string") this.sent.add(key);
+		} catch {}
 	}
 
 	/** The native action a pi `agy_action` call mirrors, if this conversation's turn has it. */
@@ -291,8 +374,6 @@ export class Conversation {
 		}
 		const command = this.settings.command();
 		if (!command) throw new Error("Antigravity is not installed. Install the Antigravity CLI (`agy`) and sign in, then retry.");
-		this.server.tools = tools;
-		const address = await this.server.start();
 		mkdirSync(this.settings.geminiDir, { recursive: true });
 		// An older, looser copy must not stand in for settings that cannot be read now.
 		try {
@@ -303,6 +384,8 @@ export class Conversation {
 			const hint = error instanceof SettingsError ? ` ${error.hint}` : "";
 			throw new Error(`Antigravity did not start: ${error instanceof Error ? error.message : String(error)}.${hint} Then send your message again.`);
 		}
+		this.server.tools = tools;
+		const address = await this.server.start();
 		const [program, ...programArgs] = command;
 		const acp = new AcpConnection(program, [...programArgs, "acp", "--gemini-dir", this.settings.geminiDir], cwd, agyEnv(), (method, params) => this.answerRequest(method, params));
 		acp.onNotification = (method, params) => this.onNotification(acp, method, params);
@@ -347,12 +430,14 @@ export class Conversation {
 				if (!conversationId) throw new Error("Antigravity opened no conversation.");
 			}
 			this.settings.log(`${resumed ? "resumed" : "opened"} ${conversationId} (${tools.length} tools)`);
-			const next: Live = { acp, conversationId, setupKey, instructionsKey, options };
+			const next: Live = { acp, conversationId, setupKey, instructionsKey };
+			report(next, options);
 			this.live = next;
 			return { live: next, resumed };
 		} catch (error) {
 			const died = !acp.alive;
 			await acp.close(500);
+			this.server.stop();
 			if (error instanceof AcpError && error.code === ACP_AUTH_REQUIRED) throw new Error(SIGNED_OUT);
 			// An `agy` that stops or hangs at start often wants an update or a sign-in.
 			if (died || !acp.alive) {
@@ -373,11 +458,10 @@ export class Conversation {
 		else catalog = this.loadCatalog();
 		if (!catalog) throw new Error("Antigravity did not say which models it offers. Nothing was sent.");
 		const wanted = resolveModel(model.id, catalog);
-		if (live.model !== wanted) {
+		if (live.model !== wanted || live.reported !== wanted) {
 			const answer = await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "model", value: wanted }, OPEN_WAIT_MS);
-			const current = currentModelOf(answer?.configOptions);
-			if (current !== wanted) throw new Error(`Antigravity did not switch to ${wanted}${current ? ` (it runs ${current})` : ""}. Nothing was sent.`);
-			if (answer?.configOptions) live.options = answer.configOptions;
+			report(live, answer?.configOptions);
+			if (live.reported !== wanted) throw new Error(`Antigravity did not switch to ${wanted}${live.reported ? ` (it runs ${live.reported})` : ""}. Nothing was sent.`);
 			live.model = wanted;
 			live.thinking = undefined;
 			this.settings.log(`${model.id} runs ${wanted}`);
@@ -385,15 +469,18 @@ export class Conversation {
 		const requested = options?.reasoning ? (model as any).thinkingLevelMap?.[options.reasoning] : undefined;
 		const level = requested ? pickThinking(requested, offered(live.options, "thought_level")) : undefined;
 		if (level && live.thinking !== level) {
-			await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "thought_level", value: level }, OPEN_WAIT_MS);
+			const answer = await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "thought_level", value: level }, OPEN_WAIT_MS);
+			report(live, answer?.configOptions);
 			live.thinking = level;
 		}
+		// The last word on the model, after every change and any update between turns.
+		if (live.reported !== wanted) throw new Error(`Antigravity runs ${live.reported ?? "an unknown model"} instead of ${wanted}. Nothing was sent.`);
 		return live.thinking;
 	}
 
 	private async onToolCall(name: string, args: Record<string, unknown>): Promise<McpResult> {
 		const turn = this.turn;
-		if (!turn || turn.over) return { content: [{ type: "text", text: "No turn is running." }], isError: true };
+		if (!turn || turn.over || !turn.nativeActive) return { content: [{ type: "text", text: "No turn is running." }], isError: true };
 		if (name === AWAIT_TOOL) return turn.awaitResult(String(args.call_id ?? ""));
 		if (!this.server.tools.some((tool) => tool.name === name)) return { content: [{ type: "text", text: `There is no tool named ${name}.` }], isError: true };
 		return turn.toolCall(name, args);
@@ -409,7 +496,9 @@ export class Conversation {
 		const cancelled = { outcome: { outcome: "cancelled" } };
 		const live = this.live;
 		const turn = this.turn;
-		if (!live || params?.sessionId !== live.conversationId || !turn || turn.over) {
+		// Only while `agy` works on a prompt of a turn that pi still shows. A finished prompt
+		// whose output pi still drains does not count.
+		if (!live || params?.sessionId !== live.conversationId || !turn || turn.over || !turn.nativeActive) {
 			this.settings.log(`cancelled a permission request outside a running turn (${String(params?.toolCall?.title ?? "")})`);
 			// Work nobody asked for: stop it, as with unrequested text.
 			if (live && params?.sessionId === live.conversationId) {
@@ -431,15 +520,24 @@ export class Conversation {
 		if (method !== "session/update" || live?.acp !== acp || params?.sessionId !== live.conversationId) return;
 		const update = params.update ?? {};
 		const turn = this.turn;
-		// `agy` may start work on its own (an idle check-in). Outside a pi turn nobody
-		// asked for it, and it spends the plan: cancel it and stop the program.
-		if (!turn || turn.over) {
+		if (update.sessionUpdate === "config_option_update") report(live, update.configOptions);
+		// `agy` may start work on its own (an idle check-in). Without a prompt in `agy`
+		// nobody asked for it, and it spends the plan: cancel it and stop the program.
+		// Output that pi still drains from the finished prompt stays.
+		if (!turn || !turn.nativeActive) {
 			if (["agent_message_chunk", "agent_thought_chunk", "tool_call"].includes(update.sessionUpdate)) {
 				this.settings.log(`unrequested ${update.sessionUpdate} outside a turn: cancelling and stopping the program`);
 				acp.notify("session/cancel", { sessionId: live.conversationId });
 				this.stop();
 			}
 			return;
+		}
+		if (turn.over) return;
+		const call = this.call;
+		if (call?.options?.onProviderStreamEvent) {
+			try {
+				void Promise.resolve(call.options.onProviderStreamEvent(params, call.model)).catch(() => {});
+			} catch {}
 		}
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
@@ -461,7 +559,7 @@ export class Conversation {
 			case "config_option_update": {
 				// The turn runs on the model pi asked for, or not at all: another model spends
 				// other quota, and a non-Gemini model is not this provider's.
-				const current = currentModelOf(update.configOptions);
+				const current = live.reported;
 				if (current && current !== live.model) {
 					this.settings.log(`program moved to ${current} during a turn on ${live.model}; stopping it`);
 					turn.lost(`Antigravity moved the conversation from ${live.model} to ${current}. This provider runs only the Gemini model you chose.`);

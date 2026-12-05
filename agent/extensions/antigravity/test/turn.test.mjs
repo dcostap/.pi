@@ -106,6 +106,25 @@ const tests = {
 		assert.match(first.final().error.errorMessage, /steer refused/);
 	},
 
+	async "a steer that fails after the first prompt finished fails the turn"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.actionStarted({ toolCallId: "n1", name: "view_file", title: "Read", status: "completed" });
+		await first.done;
+		h.prompts[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+		await new Promise((resolve) => setTimeout(resolve, 10));
+		turn.send([{ type: "text", text: "late steer" }]);
+		h.prompts[1].reject(new Error("steer refused"));
+		const second = stream();
+		turn.attach(second, MODEL, undefined);
+		await second.done;
+		assert.equal(second.final().type, "error");
+		assert.match(second.final().error.errorMessage, /steer refused/);
+	},
+
 	async "a successful steer ends the turn with the steer's usage"() {
 		const h = host();
 		const turn = new Turn(h, MODEL);

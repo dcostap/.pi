@@ -59,8 +59,9 @@ export class Turn {
 	private open: { kind: "text" | "thinking"; index: number } | undefined;
 	private readonly signals: { signal: AbortSignal; listener: () => void }[] = [];
 	private outstanding = 0;
+	/** Each prompt's outcome, in the order they were sent. The newest one decides the turn. */
+	private readonly outcomes: { answer?: any; error?: unknown; settled: boolean }[] = [];
 	private lastAnswer: any;
-	private lastError: unknown;
 	private said = "";
 	private ending = false;
 	private closed = false;
@@ -84,6 +85,11 @@ export class Turn {
 
 	get over(): boolean {
 		return this.closed;
+	}
+
+	/** `agy` still works on a prompt of this turn. Permissions and tool calls count only then. */
+	get nativeActive(): boolean {
+		return this.outstanding > 0;
 	}
 
 	/** Takes the pi stream of one provider call and drains the queue into it. */
@@ -129,14 +135,17 @@ export class Turn {
 		if (end >= 0) this.queue.splice(end, 1);
 		this.ending = false;
 		this.outstanding++;
+		const outcome: { answer?: any; error?: unknown; settled: boolean } = { settled: false };
+		this.outcomes.push(outcome);
 		this.host.prompt(blocks).then(
 			(answer) => {
-				// A steer ends the earlier prompt at once, without usage. The last answer has it.
-				if (!this.lastAnswer || answer?.usage) this.lastAnswer = answer;
+				outcome.answer = answer;
+				outcome.settled = true;
 				this.promptSettled();
 			},
 			(error) => {
-				this.lastError = error;
+				outcome.error = error ?? new Error("unknown error");
+				outcome.settled = true;
 				this.promptSettled();
 			},
 		);
@@ -149,11 +158,15 @@ export class Turn {
 		if (this.closed) return this.maybeFinished();
 		if (this.ending) return;
 		this.ending = true;
-		// A superseded prompt answers without usage; a failed steer must not hide behind it.
-		if (this.lastAnswer && (this.lastAnswer.usage || !this.lastError)) this.push({ type: "end" });
-		else {
-			const reason = this.lastError instanceof Error ? this.lastError.message : String(this.lastError ?? "unknown error");
-			this.push({ type: "fail", reason: "error", message: reason });
+		// A steer ends the earlier prompt at once, without usage. The newest prompt decides:
+		// its answer carries the usage, and its failure is the turn's failure.
+		const newest = this.outcomes[this.outcomes.length - 1];
+		if (newest && newest.error === undefined) {
+			this.lastAnswer = newest.answer;
+			this.push({ type: "end" });
+		} else {
+			const error = newest?.error;
+			this.push({ type: "fail", reason: "error", message: error instanceof Error ? error.message : String(error ?? "unknown error") });
 		}
 	}
 

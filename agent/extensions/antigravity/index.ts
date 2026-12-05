@@ -20,7 +20,7 @@ import { createAssistantMessageEventStream, type AssistantMessage, type Assistan
 import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
-import { Conversation, findAgy, type BridgeSettings, type SessionEnv } from "./conversation.ts";
+import { agyEnv, Conversation, findAgy, type BridgeSettings, type SessionEnv } from "./conversation.ts";
 import { ACTION_TOOL } from "./guide.ts";
 import { PROVIDER } from "./history.ts";
 import { MODELS } from "./models.ts";
@@ -50,6 +50,9 @@ const settings: BridgeSettings = {
 };
 
 const conversations = new Map<string, Conversation>();
+/** When pi's agent loop last prepared an Antigravity call, per session. */
+const armed = new Map<string, number>();
+const ARM_MS = 60_000;
 const sessions = new Map<string, SessionEnv>();
 
 function failed(model: Model<any>, reason: "error" | "aborted", text: string): AssistantMessage {
@@ -69,8 +72,12 @@ function failed(model: Model<any>, reason: "error" | "aborted", text: string): A
 function streamAntigravity(model: Model<any>, context: any, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
 	const sessionId = options?.sessionId;
-	if (!sessionId || options?.cacheRetention === "none" || options?.disableContinuation === true) {
-		log(`refused a one-off request (session=${sessionId ?? "none"}, cacheRetention=${options?.cacheRetention ?? "default"})`);
+	// Only a call that pi's agent loop just prepared for this session, used once.
+	const armedAt = sessionId ? armed.get(sessionId) : undefined;
+	if (sessionId) armed.delete(sessionId);
+	const fromLoop = armedAt !== undefined && Date.now() - armedAt < ARM_MS;
+	if (!sessionId || !fromLoop || options?.cacheRetention === "none" || options?.disableContinuation === true) {
+		log(`refused a one-off request (session=${sessionId ?? "none"}, from agent loop=${fromLoop}, cacheRetention=${options?.cacheRetention ?? "default"})`);
 		stream.push({ type: "error", reason: "error", error: failed(model, "error", ONE_OFF_REFUSAL) });
 		stream.end();
 		return stream;
@@ -93,6 +100,7 @@ function streamAntigravity(model: Model<any>, context: any, options?: SimpleStre
 		const aborted = options?.signal?.aborted === true;
 		const text = aborted ? "Operation aborted" : error instanceof Error ? error.message : String(error);
 		log(`turn failed: ${text}`);
+		conversation.armIdle();
 		stream.push({ type: "error", reason: aborted ? "aborted" : "error", error: failed(model, aborted ? "aborted" : "error", text) });
 		stream.end();
 	});
@@ -150,16 +158,22 @@ export default function (pi: ExtensionAPI) {
 	} as any);
 
 	// The provider needs each session's directory; pi gives it to hooks only.
+	// pi fires `context` right before each agent-loop model call, and never for one-off
+	// calls (titles, summaries, compaction). It arms one Antigravity call for the session.
 	pi.on("context", (_event, ctx) => {
 		const id = ctx.sessionManager.getSessionId();
 		sessions.set(id, {
 			cwd: ctx.cwd,
+			mirror: pi.getActiveTools().includes(ACTION_TOOL),
 			notify: ctx.hasUI ? (text, kind) => ctx.ui.notify(text, kind) : undefined,
 		});
+		if (ctx.model?.provider === PROVIDER) armed.set(id, Date.now());
+		else armed.delete(id);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
 		const id = ctx.sessionManager.getSessionId();
+		armed.delete(id);
 		conversations.get(id)?.stop();
 		conversations.delete(id);
 		sessions.delete(id);
@@ -173,7 +187,7 @@ export default function (pi: ExtensionAPI) {
 			const version = command
 				? await new Promise<string>((resolve) => {
 						const [program, ...args] = command;
-						execFile(program, [...args, "--version"], { timeout: 15_000, windowsHide: true }, (error, stdout) => resolve(error ? `unknown (${error.message})` : stdout.trim()));
+						execFile(program, [...args, "--version"], { env: agyEnv(), timeout: 15_000, windowsHide: true }, (error, stdout) => resolve(error ? `unknown (${error.message})` : stdout.trim()));
 					})
 				: "not installed";
 			ctx.ui.notify(

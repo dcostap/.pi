@@ -28,6 +28,7 @@ export function world(name, rules, extra = {}) {
 		agyState: join(root, "agy-state"),
 		script: join(root, "script.json"),
 		modelLog: join(root, "fake-model.jsonl"),
+		payloadLog: join(root, "payloads.jsonl"),
 		bridgeLog: join(root, "bridge.log"),
 	};
 	for (const dir of [paths.agentDir, paths.sessions, paths.work]) mkdirSync(dir, { recursive: true });
@@ -48,6 +49,7 @@ export function env(paths, more = {}) {
 		FAKE_AGY_STATE: paths.agyState,
 		FAKE_AGY_SCRIPT: paths.script,
 		FAKE_MODEL_LOG: paths.modelLog,
+		FAKE_PAYLOAD_LOG: paths.payloadLog,
 		...more,
 	};
 }
