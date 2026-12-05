@@ -3176,7 +3176,9 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 					prepared.push(item);
 				}
 				signal?.throwIfAborted();
-				return ensureManager(ctx).addMany(prepared).map(r => ({ id: r.id, name: r.title, cursor: 0 }));
+				return ensureManager(ctx).addMany(prepared).map(r => ({
+					id: r.id, name: r.title, cursor: 0, model: r.modelRef, thinking: r.thinking,
+				}));
 			} catch (error) { await cleanupPreparedAgents(prepared); throw error; }
 		},
 		record: id => manager!.get(id),

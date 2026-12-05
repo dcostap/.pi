@@ -11,8 +11,15 @@ import { CouncilRoom } from "./council-room.ts";
 export type Roster = (id: string) => { state: string; tool: string };
 const flat = (s: string) => s.replace(/[\x00-\x1f\x7f-\x9f]+/g, " ");
 const palette = ["accent", "success", "warning", "toolTitle"] as const;
-const ink = (room: CouncilRoom, id: string, theme: Theme, text: string) =>
-  theme.fg(palette[(room.seats.findIndex((s) => s.id === id) + 1) % palette.length]!, text);
+
+function participant(room: CouncilRoom, id: string, theme: Theme) {
+  const index = room.seats.findIndex((s) => s.id === id);
+  const seat = room.seats[index];
+  const name = theme.fg(palette[(index + 1) % palette.length]!, flat(seat?.name ?? room.name(id)));
+  return seat?.model && seat.thinking
+    ? name + theme.fg("dim", `  ${flat(seat.model)} [${flat(seat.thinking)}]`)
+    : name;
+}
 
 export function councilFooter(
   room: CouncilRoom,
@@ -29,9 +36,11 @@ export function councilFooter(
           theme.fg("dim", `   ${room.posts.length} posts`),
         ...room.seats.map((s) => {
           const r = roster(s.id);
-          return ` │ ${ink(room, s.id, theme, flat(s.name))}  ${theme.fg("muted", flat(s.absent ?? r.state))}  ${theme.fg("dim", flat(r.tool))}`;
+          return ` │ ${participant(room, s.id, theme)}  ${theme.fg("muted", flat(s.absent ?? r.state))}  ${theme.fg("dim", flat(r.tool))}`;
         }),
-        theme.fg("accent", " ╰─ ") + (last ? flat(room.format(last)) : "Independent openings"),
+        theme.fg("accent", " ╰─ ") + (last
+          ? `#${last.id} ${participant(room, last.author, theme)}${last.reply_to ? ` → #${last.reply_to}` : ""}: ${flat(last.text)}`
+          : "Independent openings"),
       ].map((l) => truncateToWidth(l, width));
     },
     handleMouse(e: TuiMouseEvent) {
@@ -88,18 +97,11 @@ export async function inspectCouncil(
             const p = room.posts[i]!;
             starts.push(lines.length);
             const line = (text: string, link?: number) => lines.push({ text, link, id: p.id });
-            line(
-              ink(room, p.author, theme, flat(room.name(p.author))) + theme.fg("dim", `  #${p.id}`),
-            );
+            line(participant(room, p.author, theme) + theme.fg("dim", `  #${p.id}`));
             const parent = p.reply_to ? room.posts[p.reply_to - 1] : undefined;
             if (parent) {
               line(
-                ink(
-                  room,
-                  parent.author,
-                  theme,
-                  `  ↳ ${flat(room.name(parent.author))} · #${parent.id}`,
-                ),
+                `  ↳ ${participant(room, parent.author, theme)} · #${parent.id}`,
                 parent.id,
               );
               const excerpt = parent.text.trim().split(/\n\s*\n/, 1)[0]!;

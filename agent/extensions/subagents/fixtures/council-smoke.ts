@@ -13,7 +13,11 @@ export default function smoke(pi: ExtensionAPI) {
         sends: [string, string][] = [],
         stopped: string[] = [];
       const names = ["Ada", "Bo"];
-      const members = names.map(() => ({ model: "test/local", thinking: "low" }));
+      const members = [
+        { model: "test/one", thinking: "low" },
+        { model: "test/two", thinking: "high" },
+      ] as const;
+      const log: unknown[] = [];
       const records = members.map(() => ({
         state: "running",
         createdAt: Date.now(),
@@ -27,14 +31,16 @@ export default function smoke(pi: ExtensionAPI) {
           },
           registerCommand() {},
           on() {},
-          appendEntry() {},
+          appendEntry(type, data) {
+            if (type === "council-log") log.push(data);
+          },
           sendMessage(m) {
             notices.push(String(m.content));
           },
         } as ExtensionAPI,
         {
           async launch() {
-            return names.map((name, i) => ({ id: String(i), name, cursor: 0 }));
+            return names.map((name, i) => ({ id: String(i), name, cursor: 0, ...members[i]! }));
           },
           record: (id) => records[+id]!,
           subscribe(_ctx, cb) {
@@ -57,6 +63,10 @@ export default function smoke(pi: ExtensionAPI) {
       assert.ok(tools.get("council_post").parameters.required.includes("reply_to"));
       await call("council_open", { title: "Test", brief: "Inspect the plan", members });
       try {
+        assert.deepEqual(log[0], {
+          title: "Test",
+          seats: names.map((name, i) => ({ id: String(i), name, ...members[i]! })),
+        });
         event({ kind: "council_post", id: "1", text: "Independent B" });
         await Promise.resolve();
         assert.equal(notices.length, 0);

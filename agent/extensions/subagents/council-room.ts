@@ -1,5 +1,9 @@
+import type { StartSpec } from "./launch-contract.ts";
+
 export type Post = { id: number; author: string; text: string; reply_to?: number; root: number };
-export type Seat = { id: string; name: string; cursor: number; opening?: string; absent?: string };
+export type Member = Pick<StartSpec, "model" | "thinking">;
+export type Seat = { id: string; name: string; cursor: number; opening?: string; absent?: string } &
+  Partial<Member>; // Older council logs did not save model details.
 
 export class CouncilRoom {
   posts: Post[] = [];
