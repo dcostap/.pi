@@ -17,7 +17,8 @@ This extension shows two Gemini models of your Google AI plan as pi models: `ant
 - Each pi turn is one ACP `session/prompt` to `agy acp`. A steer is one more `session/prompt` in the running turn.
 - `agy` keeps its own system prompt and its own file, search and terminal tools. pi never sends its own system prompt. pi sends only your own setup through `agy`'s prompt extension (`_meta.antigravity.systemPrompt.append`). Your setup is your context files, skills, working folder, extension sections and `--append-system-prompt` text.
 - pi's other tools (subagents, Anvil, todo, fetch, browser and so on) go to `agy` as a loopback MCP server named `pi`. pi's loop runs them, so their rows and results are normal.
-- An action that `agy` runs itself shows as an `agy_action` row with the real result. The tool is hidden from every model's tool list, so it changes no prompt and no cache.
+- An action that `agy` runs itself shows as an `agy_action` row with the real result. The tool is hidden from every model's tool list, so it changes no prompt and no cache. With the `tool-rows` extension, each action shows as the pi tool that does the same job: a command as `powershell` (on Windows) or `bash`, and file reads, edits, writes and searches as `read`, `edit`, `write` and `grep`. `agy`'s status checks of its own background tasks show no row.
+- A quota error from Google (`RESOURCE_EXHAUSTED`, code 429) shows as a clear "quota exceeded" error. pi does not retry it.
 - A pi tool call that runs longer than 150 s answers "still running" with a call id. `agy` then calls `await_result`, because `agy` stops waiting on an MCP call after 180 s.
 
 ## Rules it keeps

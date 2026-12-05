@@ -37,6 +37,10 @@ type Item =
 
 type PendingCall = { resolve: (result: McpResult) => void; relayed: boolean; timer: NodeJS.Timeout };
 
+const QUOTA_WORDS = /RESOURCE_EXHAUSTED|\b429\b/i;
+const QUOTA =
+	"Antigravity: Google answered RESOURCE_EXHAUSTED (code 429): your plan's quota exceeded for now, or Gemini is too busy. Wait a little or switch to another model, then send your message again.";
+
 export interface TurnHost {
 	readonly conversationId: string;
 	readonly relayMs: number;
@@ -408,7 +412,10 @@ export class Turn {
 		else if (stop === "refusal") this.finish("error", "Antigravity refused the turn. Your plan's limit may be spent.");
 		else if (!usage) {
 			// `agy` ends a failed turn (a quota error, for example) with words and no usage.
-			this.finish("error", this.said.trim() || "Antigravity ended the turn without an answer.");
+			// pi retries errors that name 429, and the bridge refuses that resend, which would
+			// hide the reason. "quota exceeded" is an error that pi does not retry.
+			const said = this.said.trim();
+			this.finish("error", QUOTA_WORDS.test(said) ? QUOTA : said || "Antigravity ended the turn without an answer.");
 		} else {
 			const input = Number(usage.inputTokens) || 0;
 			const cached = Math.min(input, Number(usage.cachedReadTokens) || 0);

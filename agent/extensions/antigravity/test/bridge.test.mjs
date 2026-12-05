@@ -826,6 +826,19 @@ ${guide.slice(0, 300)}`);
 		assert.ok(observed.every((entry) => entry.at <= turnEnd), "an observer finished after the turn ended");
 	},
 
+	async "a quota error shows its reason and pi does not retry it"() {
+		const w = world("quota", [{ match: "^go$", noUsage: true, steps: [{ text: "\n⚠ RESOURCE_EXHAUSTED (code 429): Resource has been exhausted (e.g. check quota).\n" }] }]);
+		await withPi(w, {}, async (pi) => {
+			const from = pi.events.length;
+			await pi.prompt("go");
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /quota exceeded/);
+			assert.ok(!pi.events.slice(from).some((event) => /retry/i.test(event.type)), "pi retried the turn");
+		});
+		assert.equal(prompts(w).length, 1);
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");
