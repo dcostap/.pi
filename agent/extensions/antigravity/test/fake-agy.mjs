@@ -44,10 +44,13 @@ const request = (method, params) =>
 const sessions = new Map(); // id -> { mcp, model, thought }
 let running; // { sessionId, promptIds: [], cancelled, steers: [], onSteer, onCancel }
 
+// The models the fake offers; a script can change it, like a new Gemini release.
+const CATALOG = script.catalog ?? ["gemini-4-neon", "gemini-4-hydrogen", "gemini-4-carbon", "claude-x"];
+
 function configOptions(session) {
 	return [
-		{ id: "model", category: "model", type: "select", currentValue: session.model, options: [{ value: "gemini-4-neon" }, { value: "gemini-4-hydrogen" }, { value: "gemini-4-carbon" }, { value: "claude-x" }] },
-		{ id: "thought_level", category: "thought_level", type: "select", currentValue: session.thought, options: [{ value: "low" }, { value: "medium" }, { value: "high" }, { value: "xhigh" }] },
+		{ id: "model", category: "model", type: "select", currentValue: session.model, options: CATALOG.map((value) => ({ value })) },
+		{ id: "thought_level", category: "thought_level", type: "select", currentValue: session.thought, options: (script.levels ?? ["low", "medium", "high", "xhigh"]).map((value) => ({ value })) },
 	];
 }
 
@@ -211,7 +214,7 @@ async function handle(message) {
 			const session = { id: params.sessionId, mcp: params.mcpServers?.[0], model: saved.model, thought: saved.thought };
 			sessions.set(params.sessionId, session);
 			await listTools(session);
-			return send({ id, result: { configOptions: configOptions(session) } });
+			return send({ id, result: script.resumeWithoutOptions ? {} : { configOptions: configOptions(session) } });
 		}
 		case "session/set_config_option": {
 			const session = sessions.get(params.sessionId);

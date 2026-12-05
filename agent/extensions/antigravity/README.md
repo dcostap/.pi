@@ -1,6 +1,14 @@
 # Antigravity provider
 
-This extension shows the Gemini models of your Google AI plan as pi models: `antigravity/gemini-4-neon`, `antigravity/gemini-4-hydrogen` and `antigravity/gemini-4-carbon`. It runs the Antigravity CLI (`agy`) that you installed and signed in to.
+This extension shows two Gemini models of your Google AI plan as pi models: `antigravity/neon` and `antigravity/hydrogen`. It runs the Antigravity CLI (`agy`) that you installed and signed in to.
+
+## Models and updates
+
+- Each turn runs the newest `gemini-<version>-neon` or `gemini-<version>-hydrogen` that `agy` offers. When Google releases a new version, pi uses it without a change here, and your sessions keep their model. Only exact names count: `gemini-5-neon-preview` or an orchestrator model is never chosen. If the newest version is not clear, or the family is gone, the turn fails before anything is sent.
+- Before each prompt, the bridge confirms that `agy` runs the exact model it chose. If a resumed conversation does not report the models on offer, the bridge uses the last list `agy` reported (`~/.pi/agent/antigravity/tips/catalog.json`).
+- A thinking level that `agy` does not offer for the model becomes the nearest lower one.
+- `agy` updates itself. If it stops at start (for example because it wants an update or a new sign-in), the error tells you to run `agy` in a terminal, or `agy update`.
+- `/agy-status` shows the `agy` path and version.
 
 ## How it works
 
@@ -41,7 +49,7 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 - **Two pi processes on one session:** the claim makes the second process start fresh. The check and the claim are not one atomic step, so there is a very short race window. pi's own session file has the same single-writer limit.
 - **Switch away from Antigravity:** the transcript holds real tool calls and results, so another model continues normally.
 - **Switch back:** the messages that `agy` did not see go to it once, as a handoff block before your new message.
-- **Compaction:** after a compaction, the link comes from the session's branch entries, and the summary goes to `agy` as a handoff.
+- **Compaction:** set `/compaction-model` to a model from another provider once. If the compaction keeps the last Antigravity answer, the native conversation goes on. If it removed every Antigravity answer, the next turn starts a new conversation from the compacted context.
 - **Disconnect after `agy` accepted a prompt:** the turn ends with an error that says the result is uncertain. Nothing is sent again.
 
 ## Files
@@ -53,6 +61,7 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 - `guide.ts`: the appended guide and the exported tools.
 - `acp.ts`, `mcp.ts`: the ACP connection and the loopback MCP server.
 - `settings.ts`: copies your `agy` settings into the bridge's data folder.
+- `models.ts`: the two pi models and the choice of the newest Gemini version.
 
 Data: `~/.pi/agent/antigravity/gemini` is the `--gemini-dir` for `agy`. It keeps the bridge separate from your own `agy` setup (your MCP servers and plugins do not load). Your sign-in stays in the system keychain.
 
@@ -68,5 +77,6 @@ The tests use a scripted fake `agy` (`test/fake-agy.mjs`) and a fake second mode
 node --experimental-transform-types --no-warnings test/turn.test.mjs
 node --experimental-transform-types --no-warnings test/mcp.test.mjs
 node --experimental-transform-types --no-warnings test/settings.test.mjs
+node --experimental-transform-types --no-warnings test/models.test.mjs
 node test/bridge.test.mjs [name filter]
 ```

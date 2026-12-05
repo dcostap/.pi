@@ -13,6 +13,7 @@
 //
 // See README.md for how resume, model switches, compaction and subagents work.
 
+import { execFile } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -22,6 +23,7 @@ import { Type } from "typebox";
 import { Conversation, findAgy, type BridgeSettings, type SessionEnv } from "./conversation.ts";
 import { ACTION_TOOL } from "./guide.ts";
 import { PROVIDER } from "./history.ts";
+import { MODELS } from "./models.ts";
 
 const ROOT = join(getAgentDir(), "antigravity");
 const LOG = process.env.AGY_BRIDGE_LOG ?? (process.env.AGY_BRIDGE_DEBUG ? join(ROOT, "bridge.log") : undefined);
@@ -29,20 +31,6 @@ const ONE_OFF_REFUSAL =
 	"Antigravity models run only as the session's agent. Use another model for summaries, compaction and other one-off requests (for example with /compaction-model).";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-const TO_XHIGH = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null };
-const TO_HIGH = { ...TO_XHIGH, xhigh: null };
-const MODELS = [
-	{ id: "gemini-4-neon", name: "Gemini 4 Neon", thinkingLevelMap: TO_XHIGH },
-	{ id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", thinkingLevelMap: TO_XHIGH },
-	{ id: "gemini-4-carbon", name: "Gemini 4 Carbon", thinkingLevelMap: TO_HIGH },
-].map((model) => ({
-	...model,
-	reasoning: true,
-	input: ["text", "image"] as ("text" | "image")[],
-	contextWindow: 1_048_576,
-	maxTokens: 65_536,
-	cost: ZERO_COST,
-}));
 
 function log(text: string): void {
 	if (!LOG) return;
@@ -161,12 +149,11 @@ export default function (pi: ExtensionAPI) {
 		},
 	} as any);
 
-	// The provider needs each session's directory and branch; pi gives them to hooks only.
+	// The provider needs each session's directory; pi gives it to hooks only.
 	pi.on("context", (_event, ctx) => {
 		const id = ctx.sessionManager.getSessionId();
 		sessions.set(id, {
 			cwd: ctx.cwd,
-			branch: () => ctx.sessionManager.getBranch(),
 			notify: ctx.hasUI ? (text, kind) => ctx.ui.notify(text, kind) : undefined,
 		});
 	});
@@ -183,8 +170,14 @@ export default function (pi: ExtensionAPI) {
 		handler: async (_args, ctx) => {
 			const command = findAgy();
 			const id = ctx.sessionManager.getSessionId();
+			const version = command
+				? await new Promise<string>((resolve) => {
+						const [program, ...args] = command;
+						execFile(program, [...args, "--version"], { timeout: 15_000, windowsHide: true }, (error, stdout) => resolve(error ? `unknown (${error.message})` : stdout.trim()));
+					})
+				: "not installed";
 			ctx.ui.notify(
-				[`agy: ${command ? command.join(" ") : "not found"}`, `data: ${settings.geminiDir}`, `this session: ${conversations.has(id) ? "linked" : "not started"}`].join("\n"),
+				[`agy: ${command ? command.join(" ") : "not found"} (version ${version}; \`agy update\` updates it)`, `data: ${settings.geminiDir}`, `this session: ${conversations.has(id) ? "linked" : "not started"}`].join("\n"),
 				"info",
 			);
 		},

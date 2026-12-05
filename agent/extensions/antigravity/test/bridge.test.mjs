@@ -484,6 +484,69 @@ ${guide.slice(0, 300)}`);
 		assert.equal(readFileSync(target, "utf8"), copy);
 	},
 
+	async "hydrogen runs the newest Gemini Hydrogen that agy offers"() {
+		const w = world("catalog", [answer("hi")], { catalog: ["gemini-4-hydrogen", "gemini-5-hydrogen", "gemini-6-hydrogen-preview", "gemini-7-neon"] });
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("hi");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+		assert.deepEqual(agyReceived(w, "session/set_config_option")[0].params, { sessionId: prompts(w)[0].params.sessionId, configId: "model", value: "gemini-5-hydrogen" });
+	},
+
+	async "an unclear or missing family fails before any prompt"() {
+		for (const [name, catalog, words] of [
+			["ambiguous", ["gemini-5-hydrogen", "gemini-5.0-hydrogen"], /more than one newest/],
+			["missing", ["gemini-5-neon"], /offers no Gemini hydrogen model/],
+		]) {
+			const w = world(name, [answer("hi")], { catalog });
+			await withPi(w, {}, async (pi) => {
+				await pi.prompt("hi");
+				const last = lastAssistant(await pi.messages());
+				assert.equal(last.stopReason, "error");
+				assert.match(last.errorMessage, words);
+			});
+			assert.equal(prompts(w).length, 0);
+			assert.equal(agyReceived(w, "session/set_config_option").length, 0);
+		}
+	},
+
+	async "a resume that reports no catalog uses the last one agy reported"() {
+		const w = world("nocatalog", [answer("one"), answer("two")], { resumeWithoutOptions: true });
+		const file = await withPi(w, {}, async (pi) => {
+			await pi.prompt("one");
+			return (await pi.state()).sessionFile;
+		});
+		await withPi(w, { session: file }, async (pi) => {
+			await pi.prompt("two");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+		assert.equal(agyReceived(w, "session/resume").length, 1);
+		assert.deepEqual(prompts(w).map(lastBlock), ["one", "two"]);
+	},
+
+	async "after a compaction removed every Antigravity message, a new conversation starts from the summary"() {
+		const w = world("compacted", [answer("A"), answer("C")]);
+		writeFileSync(join(w.agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A");
+			await pi.command({ type: "set_model", ...ECHO });
+			await pi.prompt("B");
+			await pi.prompt("B2");
+			const compacted = await pi.command({ type: "compact" }, 60_000);
+			assert.equal(compacted.success, true, JSON.stringify(compacted));
+			const context = (await pi.messages()).filter((message) => message.role !== "system");
+			assert.ok(!context.some((message) => message.provider === "antigravity"), "the compaction kept the Antigravity answer");
+			await pi.command({ type: "set_model", ...HYDROGEN });
+			await pi.prompt("C");
+		});
+		assert.equal(agyReceived(w, "session/new").length, 2);
+		assert.equal(agyReceived(w, "session/resume").length, 0);
+		const c = prompts(w).at(-1);
+		assert.notEqual(c.params.sessionId, prompts(w)[0].params.sessionId);
+		assert.match(promptTexts(c)[0], /Earlier conversation/);
+		assert.equal(lastBlock(c), "C");
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");

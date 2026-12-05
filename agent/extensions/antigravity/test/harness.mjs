@@ -13,7 +13,7 @@ const FIXTURE = join(HERE, "fixtures", "fake-model.ts");
 const FAKE_AGY = join(HERE, "fake-agy.mjs");
 const PI = process.env.PI_BIN ?? (process.platform === "win32" ? "C:\\Program Files\\pi\\pi.exe" : "pi");
 
-export const HYDROGEN = { provider: "antigravity", modelId: "gemini-4-hydrogen" };
+export const HYDROGEN = { provider: "antigravity", modelId: "hydrogen" };
 export const ECHO = { provider: "fake", modelId: "echo" };
 
 /** One test's world: folders, logs and the fake's script. */

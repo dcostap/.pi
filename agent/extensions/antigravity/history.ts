@@ -38,22 +38,14 @@ export type Link = {
 };
 
 /**
- * The link for a new turn. `messages` is pi's context without system messages. `branch`
- * holds the session's branch entries, which still carry messages a compaction removed
- * from the context: a link found only there resumes the conversation, and the whole
- * context (summary included) is news.
+ * The link for a new turn. `messages` is pi's context without system messages. After a
+ * compaction that removed every linked message, there is no link: the next turn starts a
+ * new conversation from the compacted context, as the compaction intends.
  */
-export function findLink(messages: Msg[], branch?: readonly any[]): Link {
+export function findLink(messages: Msg[]): Link {
 	for (let i = messages.length - 1; i >= 0; i--) {
 		const link = linkOf(messages[i]);
 		if (link) return { ...link, seenThrough: i };
-	}
-	if (branch) {
-		for (let i = branch.length - 1; i >= 0; i--) {
-			const entry = branch[i];
-			const link = entry?.type === "message" ? linkOf(entry.message) : undefined;
-			if (link) return { ...link, seenThrough: -1 };
-		}
 	}
 	return { seenThrough: -1 };
 }

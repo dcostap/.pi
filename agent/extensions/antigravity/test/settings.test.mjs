@@ -40,8 +40,21 @@ const tests = {
 	},
 	"an unreadable user config is reported, not taken as a reset"() {
 		writeFileSync(join(root, "broken.json"), "{ not json");
-		assert.throws(() => mirrorSettings(gemini, join(root, "broken.json")));
+		assert.throws(() => mirrorSettings(gemini, join(root, "broken.json")), (error) => /could not read your agy settings/.test(error.message) && /delete it/.test(error.hint));
 		assert.equal(read().userSettings.permissionPreset, "AGENT_PERMISSION_PRESET_TURBO");
+	},
+	"a bridge file that cannot be written names that file and does not suggest deleting the app settings"() {
+		const blocked = join(root, "blocked");
+		mkdirSync(join(blocked, "config", "config.json"), { recursive: true });
+		const error = (() => {
+			try {
+				mirrorSettings(blocked, source);
+			} catch (caught) {
+				return caught;
+			}
+		})();
+		assert.match(error.message, /could not update the bridge's agy settings in .*blocked/);
+		assert.doesNotMatch(error.hint, /delete/i);
 	},
 	"a setting removed in the app returns to agy's default"() {
 		writeFileSync(source, JSON.stringify({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } }));

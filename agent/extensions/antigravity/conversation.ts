@@ -9,7 +9,8 @@ import { ACP_AUTH_REQUIRED, AcpConnection, AcpError } from "./acp.ts";
 import { AWAIT_TOOL, composeGuide, exportTools } from "./guide.ts";
 import { findLink, promptBlocks, textOf, userBlocks } from "./history.ts";
 import { type McpContent, type McpResult, ToolServer } from "./mcp.ts";
-import { mirrorSettings, userConfigPath } from "./settings.ts";
+import { offered, pickThinking, resolveModel } from "./models.ts";
+import { mirrorSettings, SettingsError } from "./settings.ts";
 import { Turn, type TurnHost } from "./turn.ts";
 
 const OPEN_WAIT_MS = 120_000;
@@ -21,7 +22,6 @@ const SIGNED_OUT = "Antigravity is signed out. Run `agy` in a terminal to sign i
 
 export type SessionEnv = {
 	cwd: string;
-	branch?: () => readonly any[];
 	notify?: (text: string, kind: "info" | "warning" | "error") => void;
 };
 
@@ -35,7 +35,16 @@ export type BridgeSettings = {
 	log: (text: string) => void;
 };
 
-type Live = { acp: AcpConnection; conversationId: string; setupKey: string; instructionsKey: string; model?: string; thinking?: string };
+type Live = {
+	acp: AcpConnection;
+	conversationId: string;
+	setupKey: string;
+	instructionsKey: string;
+	/** The config options `agy` reported last: the model catalog and the thinking levels. */
+	options?: unknown;
+	model?: string;
+	thinking?: string;
+};
 
 /** A tip file: the token of the conversation's last pi message and the instructions it ran with. */
 type Tip = { token: string; instructions: string };
@@ -141,7 +150,7 @@ export class Conversation {
 		// instructions or a changed folder need a new conversation. Tools are replaced on
 		// resume, so a tool change alone does not.
 		const instructionsKey = hash(JSON.stringify([guide, env.cwd]));
-		let link = findLink(messages, env.branch?.());
+		let link = findLink(messages);
 		if (link.conversationId) {
 			// The branch continues the native conversation only from its newest message.
 			// A missing or unreadable tip counts as a mismatch.
@@ -228,6 +237,23 @@ export class Conversation {
 		};
 	}
 
+	/** The last model catalog `agy` reported, for a resume that does not report one. */
+	private loadCatalog(): string[] | undefined {
+		try {
+			const catalog = JSON.parse(readFileSync(join(this.settings.tipsDir, "catalog.json"), "utf8"));
+			return Array.isArray(catalog) && catalog.every((item) => typeof item === "string") ? catalog : undefined;
+		} catch {
+			return undefined;
+		}
+	}
+
+	private saveCatalog(catalog: string[]): void {
+		try {
+			mkdirSync(this.settings.tipsDir, { recursive: true });
+			writeFileSync(join(this.settings.tipsDir, "catalog.json"), JSON.stringify(catalog));
+		} catch {}
+	}
+
 	private readTip(conversationId: string): Tip | undefined {
 		try {
 			const tip = JSON.parse(readFileSync(join(this.settings.tipsDir, hash(conversationId)), "utf8"));
@@ -274,7 +300,8 @@ export class Conversation {
 			if (changed.length > 0) this.settings.log(`copied agy settings: ${changed.join(", ")}`);
 		} catch (error) {
 			this.settings.log(`could not copy agy settings: ${String(error)}`);
-			throw new Error(`Antigravity did not start: it could not read your agy settings in ${userConfigPath()} (${error instanceof Error ? error.message : String(error)}). Fix or delete that file, then send your message again.`);
+			const hint = error instanceof SettingsError ? ` ${error.hint}` : "";
+			throw new Error(`Antigravity did not start: ${error instanceof Error ? error.message : String(error)}.${hint} Then send your message again.`);
 		}
 		const [program, ...programArgs] = command;
 		const acp = new AcpConnection(program, [...programArgs, "acp", "--gemini-dir", this.settings.geminiDir], cwd, agyEnv(), (method, params) => this.answerRequest(method, params));
@@ -301,9 +328,10 @@ export class Conversation {
 			};
 			let conversationId: string | undefined;
 			let resumed = false;
+			let options: unknown;
 			if (wanted && init?.agentCapabilities?.sessionCapabilities?.resume) {
 				try {
-					await acp.request("session/resume", { sessionId: wanted, ...session }, OPEN_WAIT_MS);
+					options = (await acp.request("session/resume", { sessionId: wanted, ...session }, OPEN_WAIT_MS))?.configOptions;
 					conversationId = wanted;
 					resumed = true;
 				} catch (error) {
@@ -314,30 +342,48 @@ export class Conversation {
 			}
 			if (!conversationId) {
 				const opened = await acp.request("session/new", session, OPEN_WAIT_MS);
+				options = opened?.configOptions;
 				conversationId = typeof opened?.sessionId === "string" ? opened.sessionId : "";
 				if (!conversationId) throw new Error("Antigravity opened no conversation.");
 			}
 			this.settings.log(`${resumed ? "resumed" : "opened"} ${conversationId} (${tools.length} tools)`);
-			const next: Live = { acp, conversationId, setupKey, instructionsKey };
+			const next: Live = { acp, conversationId, setupKey, instructionsKey, options };
 			this.live = next;
 			return { live: next, resumed };
 		} catch (error) {
+			const died = !acp.alive;
 			await acp.close(500);
 			if (error instanceof AcpError && error.code === ACP_AUTH_REQUIRED) throw new Error(SIGNED_OUT);
+			// An `agy` that stops or hangs at start often wants an update or a sign-in.
+			if (died || !acp.alive) {
+				const words = error instanceof Error ? error.message : String(error);
+				throw new Error(`Antigravity could not start (${words}). Run \`agy\` in a terminal to see why. If it asks for an update, run \`agy update\`.`);
+			}
 			throw error;
 		}
 	}
 
-	/** Chooses the Gemini model and thinking level, and confirms the model. */
+	/**
+	 * Chooses the newest Gemini model of the pi model's family that `agy` offers, and the
+	 * thinking level. Confirms the exact model before any prompt goes out.
+	 */
 	private async configure(live: Live, model: Model<any>, options: SimpleStreamOptions | undefined): Promise<string | undefined> {
-		if (live.model !== model.id) {
-			const answer = await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "model", value: model.id }, OPEN_WAIT_MS);
+		let catalog = offered(live.options, "model");
+		if (catalog) this.saveCatalog(catalog);
+		else catalog = this.loadCatalog();
+		if (!catalog) throw new Error("Antigravity did not say which models it offers. Nothing was sent.");
+		const wanted = resolveModel(model.id, catalog);
+		if (live.model !== wanted) {
+			const answer = await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "model", value: wanted }, OPEN_WAIT_MS);
 			const current = currentModelOf(answer?.configOptions);
-			if (current !== model.id) throw new Error(`Antigravity did not switch to ${model.id}${current ? ` (it runs ${current})` : ""}.`);
-			live.model = model.id;
+			if (current !== wanted) throw new Error(`Antigravity did not switch to ${wanted}${current ? ` (it runs ${current})` : ""}. Nothing was sent.`);
+			if (answer?.configOptions) live.options = answer.configOptions;
+			live.model = wanted;
 			live.thinking = undefined;
+			this.settings.log(`${model.id} runs ${wanted}`);
 		}
-		const level = options?.reasoning ? (model as any).thinkingLevelMap?.[options.reasoning] : undefined;
+		const requested = options?.reasoning ? (model as any).thinkingLevelMap?.[options.reasoning] : undefined;
+		const level = requested ? pickThinking(requested, offered(live.options, "thought_level")) : undefined;
 		if (level && live.thinking !== level) {
 			await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "thought_level", value: level }, OPEN_WAIT_MS);
 			live.thinking = level;
