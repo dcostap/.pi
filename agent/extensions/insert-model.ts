@@ -45,7 +45,7 @@ export default function (pi: ExtensionAPI): void {
 						ctx.model,
 						ctx.modelRegistry.runtime,
 						ctx.scopedModels,
-						(model) => finish(`${model.provider}/${model.id}:${thinkingLevel(model)}`),
+						(model) => finish(`${model.provider}/${model.id} (${thinkingLevel(model)} reasoning)`),
 						() => finish(undefined),
 					);
 				});

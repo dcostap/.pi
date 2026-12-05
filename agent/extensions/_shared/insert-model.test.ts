@@ -71,7 +71,7 @@ for (const [text, cursor] of [["before after", 7], ["after", 0], ["first\nbefore
 	test(`inserts at cursor ${cursor} in ${JSON.stringify(text)}`, async () => {
 		const { state, run } = setup(text, cursor);
 		await run();
-		const inserted = "test/chosen:high ";
+		const inserted = "test/chosen (high reasoning) ";
 		expect(state.text).toBe(text.slice(0, cursor) + inserted + text.slice(cursor));
 		expect(state.cursor).toBe(cursor + inserted.length);
 		expect(state.pastes).toBe(1);
