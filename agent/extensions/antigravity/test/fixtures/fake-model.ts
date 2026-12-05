@@ -110,7 +110,7 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("test-oneoff", {
 		description: "test only",
 		handler: async (_args: string, ctx: any) => {
-			const model = ctx.modelRegistry.find("antigravity", "hydrogen");
+			const model = ctx.modelRegistry.find("antigravity", "gemini-4-hydrogen");
 			const answer = await ctx.modelRegistry.complete(
 				model,
 				{ systemPrompt: "Name it.", messages: [{ role: "user", content: [{ type: "text", text: "ONLY A TITLE" }], timestamp: Date.now() }] },
@@ -136,7 +136,7 @@ export default function (pi: ExtensionAPI) {
 	pi.on("context_with_system", async (_event: any, ctx: any) => {
 		if (!process.env.FAKE_ONEOFF_IN_LOOP || oneoffFired) return;
 		oneoffFired = true;
-		const model = ctx.modelRegistry.find("antigravity", "hydrogen");
+		const model = ctx.modelRegistry.find("antigravity", "gemini-4-hydrogen");
 		const answer = await ctx.modelRegistry.complete(
 			model,
 			{ systemPrompt: "Name it.", messages: [{ role: "user", content: [{ type: "text", text: "ONLY A TITLE" }], timestamp: Date.now() }] },

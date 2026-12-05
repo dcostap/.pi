@@ -1,10 +1,12 @@
 # Antigravity provider
 
-This extension shows two Gemini models of your Google AI plan as pi models: `antigravity/neon` and `antigravity/hydrogen`. It runs the Antigravity CLI (`agy`) that you installed and signed in to.
+This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan as pi models, by Google's names: for example `antigravity/gemini-4-neon` ("Gemini 4 Neon") and `antigravity/gemini-4-hydrogen`. It runs the Antigravity CLI (`agy`) that you installed and signed in to.
 
 ## Models and updates
 
-- Each turn runs the newest `gemini-<version>-neon` or `gemini-<version>-hydrogen` that `agy` offers. When Google releases a new version, pi uses it without a change here, and your sessions keep their model. Only exact names count: `gemini-5-neon-preview` or an orchestrator model is never chosen. If the newest version is not clear, or the family is gone, the turn fails before anything is sent.
+- pi lists the newest `gemini-<version>-neon` and `gemini-<version>-hydrogen` from the last model list that `agy` reported (`gemini-4-…` before the first one). When `agy` reports a new list, pi shows the new versions at once, without a restart. Only exact names count: `gemini-5-neon-preview` or an orchestrator model is never listed.
+- A turn runs the model it names. If `agy` no longer offers that version, the turn runs the newest of the same family, so a Gemini release never breaks a session. If the newest version is not clear, or the family is gone, the turn fails before anything is sent.
+- To keep both models in your model cycle across versions, use the pattern `antigravity/*` in `enabledModels`.
 - Before each prompt, the bridge confirms that `agy` runs the exact model it chose. If a resumed conversation does not report the models on offer, the bridge uses the last list `agy` reported (`~/.pi/agent/antigravity/tips/catalog.json`). Then it runs the newest model of that saved list. A newer model that came with an `agy` update is used once a new conversation reports it. The check before the prompt shows only that `agy` accepted the chosen model, not that no newer one exists.
 - A thinking level that `agy` does not offer for the model becomes the nearest lower one.
 - `agy` updates itself. If it stops at start (for example because it wants an update or a new sign-in), the error tells you to run `agy` in a terminal, or `agy update`.

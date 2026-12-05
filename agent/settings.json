@@ -13,8 +13,7 @@
     "claude-bridge/claude-opus-5-5",
     "claude-bridge/claude-haiku-5-5",
     "openai-codex/gpt-6.2-astra",
-    "antigravity/neon",
-    "antigravity/hydrogen"
+    "antigravity/*"
   ],
   "steeringMode": "all",
   "theme": "light/dark",

@@ -487,13 +487,29 @@ ${guide.slice(0, 300)}`);
 		assert.equal(readFileSync(target, "utf8"), copy);
 	},
 
-	async "hydrogen runs the newest Gemini Hydrogen that agy offers"() {
-		const w = world("catalog", [answer("hi")], { catalog: ["gemini-4-hydrogen", "gemini-5-hydrogen", "gemini-6-hydrogen-preview", "gemini-7-neon"] });
+	async "a version agy no longer offers runs the newest of its family, and pi lists the new one"() {
+		const w = world("catalog", [answer("hi")], { catalog: ["gemini-5-hydrogen", "gemini-6-hydrogen-preview", "gemini-7-neon"] });
 		await withPi(w, {}, async (pi) => {
+			const ids = async () => (await pi.command({ type: "get_available_models" })).data.models.filter((model) => model.provider === "antigravity").map((model) => `${model.id} ${model.name}`);
+			assert.deepEqual(await ids(), ["gemini-4-neon Gemini 4 Neon", "gemini-4-hydrogen Gemini 4 Hydrogen"]);
 			await pi.prompt("hi");
 			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+			assert.deepEqual(await ids(), ["gemini-7-neon Gemini 7 Neon", "gemini-5-hydrogen Gemini 5 Hydrogen"]);
 		});
 		assert.deepEqual(agyReceived(w, "session/set_config_option")[0].params, { sessionId: prompts(w)[0].params.sessionId, configId: "model", value: "gemini-5-hydrogen" });
+		// The next start lists the saved catalog's models.
+		await withPi(w, {}, async (pi) => {
+			const listed = (await pi.command({ type: "get_available_models" })).data.models.filter((model) => model.provider === "antigravity").map((model) => model.id);
+			assert.deepEqual(listed, ["gemini-7-neon", "gemini-5-hydrogen"]);
+		});
+	},
+
+	async "a model that agy offers runs as named"() {
+		const w = world("exact", [answer("hi")], { catalog: ["gemini-4-hydrogen", "gemini-5-hydrogen", "gemini-4-neon"] });
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("hi");
+		});
+		assert.equal(agyReceived(w, "session/set_config_option")[0].params.value, "gemini-4-hydrogen");
 	},
 
 	async "an unclear or missing family fails before any prompt"() {
@@ -769,7 +785,7 @@ ${guide.slice(0, 300)}`);
 			const from = pi.events.length;
 			await pi.command({ type: "prompt", message: "go" });
 			await pi.waitEvent((event) => event.type === "tool_execution_start", { from });
-			await pi.command({ type: "set_model", provider: "antigravity", modelId: "neon" });
+			await pi.command({ type: "set_model", provider: "antigravity", modelId: "gemini-4-neon" });
 			await pi.waitEvent((event) => event.type === "agent_settled", { from });
 			const last = lastAssistant(await pi.messages());
 			assert.equal(last.stopReason, "error");

@@ -9,7 +9,7 @@ import { ACP_AUTH_REQUIRED, AcpConnection, AcpError } from "./acp.ts";
 import { AWAIT_TOOL, composeGuide, exportTools } from "./guide.ts";
 import { findLink, promptBlocks, textOf, userBlocks } from "./history.ts";
 import { type McpContent, type McpResult, ToolServer } from "./mcp.ts";
-import { offered, pickThinking, resolveModel } from "./models.ts";
+import { chooseModel, offered, pickThinking } from "./models.ts";
 import { mirrorSettings, SettingsError } from "./settings.ts";
 import { Turn, type TurnHost } from "./turn.ts";
 
@@ -42,6 +42,8 @@ export type BridgeSettings = {
 	relayMs: number;
 	idleMs: number;
 	log: (text: string) => void;
+	/** `agy` reported a catalog that differs from the saved one. */
+	onCatalog?: (catalog: string[]) => void;
 };
 
 type Live = {
@@ -457,10 +459,16 @@ export class Conversation {
 	}
 
 	private saveCatalog(catalog: string[]): void {
+		const text = JSON.stringify(catalog);
+		const file = join(this.settings.tipsDir, "catalog.json");
+		try {
+			if (readFileSync(file, "utf8") === text) return;
+		} catch {}
 		try {
 			mkdirSync(this.settings.tipsDir, { recursive: true });
-			writeFileSync(join(this.settings.tipsDir, "catalog.json"), JSON.stringify(catalog));
+			writeFileSync(file, text);
 		} catch {}
+		this.settings.onCatalog?.(catalog);
 	}
 
 	private readTip(conversationId: string): Tip | undefined {
@@ -585,7 +593,7 @@ export class Conversation {
 		if (catalog) this.saveCatalog(catalog);
 		else catalog = this.loadCatalog();
 		if (!catalog) throw new Error("Antigravity did not say which models it offers. Nothing was sent.");
-		const wanted = resolveModel(model.id, catalog);
+		const wanted = chooseModel(model.id, catalog);
 		if (live.model !== wanted || live.reported !== wanted) {
 			const answer = await live.acp.request("session/set_config_option", { sessionId: live.conversationId, configId: "model", value: wanted }, OPEN_WAIT_MS);
 			report(live, answer?.configOptions);

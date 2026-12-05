@@ -14,7 +14,7 @@
 // See README.md for how resume, model switches, compaction and subagents work.
 
 import { execFile } from "node:child_process";
-import { appendFileSync, mkdirSync } from "node:fs";
+import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { convertToLlm, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -23,7 +23,7 @@ import { Type } from "typebox";
 import { agyEnv, Conversation, findAgy, type BridgeSettings, type SessionEnv } from "./conversation.ts";
 import { ACTION_TOOL } from "./guide.ts";
 import { PROVIDER } from "./history.ts";
-import { MODELS } from "./models.ts";
+import { listModels } from "./models.ts";
 
 const ROOT = join(getAgentDir(), "antigravity");
 const LOG = process.env.AGY_BRIDGE_LOG ?? (process.env.AGY_BRIDGE_DEBUG ? join(ROOT, "bridge.log") : undefined);
@@ -111,15 +111,39 @@ process.once("exit", () => {
 	for (const conversation of conversations.values()) conversation.kill();
 });
 
+/** The catalog `agy` reported last, saved by the bridge. */
+function savedCatalog(): string[] | undefined {
+	try {
+		const catalog = JSON.parse(readFileSync(join(settings.tipsDir, "catalog.json"), "utf8"));
+		return Array.isArray(catalog) && catalog.every((item) => typeof item === "string") ? catalog : undefined;
+	} catch {
+		return undefined;
+	}
+}
+
 export default function (pi: ExtensionAPI) {
-	pi.registerProvider(PROVIDER, {
-		name: "Antigravity",
-		baseUrl: "acp://agy",
-		apiKey: "not-used",
-		api: PROVIDER,
-		models: MODELS,
-		streamSimple: streamAntigravity as any,
-	} as any);
+	// pi lists the newest Gemini models that `agy` offered last time, and the list follows
+	// each new catalog at once.
+	let listed = "";
+	const register = (catalog: string[] | undefined) => {
+		const models = listModels(catalog);
+		const ids = models.map((model) => model.id).join(",");
+		if (ids === listed) return;
+		listed = ids;
+		pi.registerProvider(PROVIDER, {
+			name: "Antigravity",
+			baseUrl: "acp://agy",
+			apiKey: "not-used",
+			api: PROVIDER,
+			models,
+			streamSimple: streamAntigravity as any,
+		} as any);
+	};
+	register(savedCatalog());
+	settings.onCatalog = (catalog) => {
+		log(`agy offers: ${catalog.join(", ")}`);
+		register(catalog);
+	};
 
 	// The mirror of a native `agy` action. `agy` already ran it; pi only waits for its
 	// result. Hidden from every model's tool list, so it changes no prompt or cache.

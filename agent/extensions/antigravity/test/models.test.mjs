@@ -1,11 +1,20 @@
 // Unit tests for model resolution. Run: node --experimental-transform-types test/models.test.mjs
 
 import assert from "node:assert/strict";
-import { MODELS, offered, pickThinking, resolveModel } from "../models.ts";
+import { chooseModel, displayName, listModels, offered, pickThinking, resolveModel } from "../models.ts";
 
 const tests = {
-	"pi shows only Neon and Hydrogen"() {
-		assert.deepEqual(MODELS.map((model) => model.id), ["neon", "hydrogen"]);
+	"pi shows the newest Neon and Hydrogen by their own names"() {
+		assert.deepEqual(listModels(undefined).map((model) => [model.id, model.name]), [["gemini-4-neon", "Gemini 4 Neon"], ["gemini-4-hydrogen", "Gemini 4 Hydrogen"]]);
+		const catalog = ["gemini-4-neon", "gemini-5-neon", "gemini-4.5-hydrogen", "gemini-pro-orchestrator", "claude-opus-5-5"];
+		assert.deepEqual(listModels(catalog).map((model) => model.id), ["gemini-5-neon", "gemini-4.5-hydrogen"]);
+		assert.equal(displayName("gemini-4.5-hydrogen"), "Gemini 4.5 Hydrogen");
+	},
+	"a turn runs the named model, or the newest of its family when agy dropped it"() {
+		assert.equal(chooseModel("gemini-4-neon", ["gemini-4-neon", "gemini-5-neon"]), "gemini-4-neon");
+		assert.equal(chooseModel("gemini-4-neon", ["gemini-5-neon", "gemini-6-neon-preview"]), "gemini-5-neon");
+		assert.equal(chooseModel("neon", ["gemini-5-neon"]), "gemini-5-neon");
+		assert.throws(() => chooseModel("gemini-4-neon", ["gemini-5-hydrogen"]), /offers no Gemini neon model/);
 	},
 	"the newest version of the family wins, by number, not by text"() {
 		assert.equal(resolveModel("hydrogen", ["gemini-4-hydrogen", "gemini-10-hydrogen", "gemini-9.5-hydrogen", "gemini-4-neon"]), "gemini-10-hydrogen");
