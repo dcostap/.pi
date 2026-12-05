@@ -60,13 +60,13 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 
 - **Resume:** a new turn continues the native conversation only when the branch's last Antigravity message is the tip and the instructions are the same. This works across pi restarts.
 - **Changed instructions or folder:** a live check showed that `agy` keeps a conversation's earlier appended guide after a resume, next to the new one. So when the guide or the working folder changes (an extension section goes away, for example), the bridge starts a new conversation with the branch's history. The tip file stores the identity of the instructions, so this also works after a pi restart. A change of tools alone resumes, because `agy` replaces the tool list on resume.
-- **Rewind, fork or reload onto an older branch:** the tip does not match. The bridge starts a new conversation and gives it the branch's history as a capped handoff block.
+- **Rewind, fork or reload onto an older branch:** the tip does not match. The bridge starts a new conversation and gives it the branch's history as a bounded handoff block (default 320,000 characters). When history fits, user and assistant prose go in full while tool arguments and results stay bounded. When history exceeds the budget, the bridge shrinks tool outputs first, then clips long prose, then drops oldest unpinned messages while keeping Pi compaction/branch summaries, crash-recovery notes, the first user request on uncompacted fresh handoffs, and the newest turns. If the bridge clips prose or omits messages, it notifies you in Pi.
 - **Crash:** the bridge claims the tip (writes it empty) before it sends a turn. After a crash mid-turn, the next turn starts fresh.
 - **Abort, then a new message:** the bridge waits for `agy` to stop the old prompt (up to 12 seconds), else it restarts `agy`. So the new message never joins the stopped turn.
 - **Two pi processes on one session:** the claim makes the second process start fresh. The check and the claim are not one atomic step, so there is a very short race window. pi's own session file has the same single-writer limit.
 - **Switch away from Antigravity:** the transcript holds real tool calls and results, so another model continues normally. A switch during a turn (to any other model) stops the turn in `agy` too.
 - **Switch back:** the messages that `agy` did not see go to it once, as a handoff block before your new message.
-- **Compaction:** compaction with an Antigravity model fails at once with a clear error and changes nothing. Switch to a model from another provider to compact, or set `/compaction-model` once. If the compaction keeps the last Antigravity answer, the native conversation goes on. If it removed every Antigravity answer, the next turn starts a new conversation from the compacted context.
+- **Compaction:** compaction with an Antigravity model fails at once with a clear error and changes nothing. Use `/compact-with-model`, set `/compaction-model` once, or switch to another provider to compact. If the compaction keeps the last Antigravity answer, the native conversation goes on. If it removed every Antigravity answer, the next turn starts a new conversation from the compacted context and keeps the summary intact.
 - **Disconnect after `agy` accepted a prompt:** the turn ends with an error that says the result is uncertain. Nothing is sent again.
 
 ## Files
@@ -84,13 +84,14 @@ Data: `~/.pi/agent/antigravity/gemini` is the `--gemini-dir` for `agy`. It keeps
 
 Before each start, the bridge copies four settings from your own `agy` config (`~/.gemini/config/config.json`) into that folder: `permissionPreset`, `autoExecutionPolicy`, `nonWorkspaceFileAccessPolicy` and `enableTerminalSandbox`. So `agy` in pi decides when to ask, whether to sandbox commands and whether to read files outside the workspace as you set it in the Antigravity app, on every computer. A setting that is not in your config, or a deleted config, returns to `agy`'s default. `settings.ts` does this. When `agy` still asks, the bridge answers by the rule under Permissions, without showing you the question. This is not the same as a confirmation in the app.
 
-Settings (environment): `AGY_BRIDGE_USER_CONFIG` (the `agy` config to copy settings from), `AGY_BRIDGE_COMMAND` (a JSON array that replaces the `agy` command), `AGY_BRIDGE_DEBUG=1` (log to `~/.pi/agent/antigravity/bridge.log`), `AGY_BRIDGE_LOG` (log file path), `AGY_BRIDGE_RELAY_MS`, `AGY_BRIDGE_IDLE_MS`, `AGY_BRIDGE_QUIET_MS` (the quiet time before a turn that waits on a timer parks), `AGY_BRIDGE_GEMINI_DIR`, `AGY_BRIDGE_TIPS_DIR`.
+Settings (environment): `AGY_BRIDGE_USER_CONFIG` (the `agy` config to copy settings from), `AGY_BRIDGE_COMMAND` (a JSON array that replaces the `agy` command), `AGY_BRIDGE_DEBUG=1` (log to `~/.pi/agent/antigravity/bridge.log`), `AGY_BRIDGE_LOG` (log file path), `AGY_BRIDGE_RELAY_MS`, `AGY_BRIDGE_IDLE_MS`, `AGY_BRIDGE_QUIET_MS` (the quiet time before a turn that waits on a timer parks), `AGY_BRIDGE_HANDOFF_CHARS` (character budget for the history handoff block, default 320,000), `AGY_BRIDGE_GEMINI_DIR`, `AGY_BRIDGE_TIPS_DIR`.
 
 ## Tests
 
 The tests use a scripted fake `agy` (`test/fake-agy.mjs`) and a fake second model (`test/fixtures/fake-model.ts`). They use no quota and none of your pi setup.
 
 ```sh
+node --experimental-transform-types --no-warnings test/history.test.mjs
 node --experimental-transform-types --no-warnings test/turn.test.mjs
 node --experimental-transform-types --no-warnings test/mcp.test.mjs
 node --experimental-transform-types --no-warnings test/settings.test.mjs

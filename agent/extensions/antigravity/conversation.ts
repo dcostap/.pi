@@ -8,7 +8,7 @@ import { delimiter, join } from "node:path";
 import { getCurrentSystemMessage, getCurrentTools, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
 import { ACP_AUTH_REQUIRED, AcpConnection, AcpError } from "./acp.ts";
 import { AWAIT_TOOL, composeGuide, exportTools } from "./guide.ts";
-import { findLink, promptBlocks, textOf, userBlocks } from "./history.ts";
+import { buildHandoff, findLink, handoffNotice, type HandoffResult, textOf, userBlocks } from "./history.ts";
 import { type McpContent, type McpResult, ToolServer } from "./mcp.ts";
 import { chooseModel, offered, pickThinking } from "./models.ts";
 import { mirrorSettings, SettingsError } from "./settings.ts";
@@ -47,6 +47,8 @@ export type BridgeSettings = {
 	idleMs: number;
 	/** How long `agy` stays quiet before a turn that waits on a timer parks. */
 	quietMs: number;
+	/** Optional character budget for the history handoff block. */
+	handoffChars?: number;
 	log: (text: string) => void;
 	/** Starts a pi turn with this text, shown as a custom message. */
 	wake?: (text: string) => void;
@@ -323,6 +325,8 @@ export class Conversation {
 		let known: boolean;
 		let thinking: string | undefined;
 		let blocks: Record<string, unknown>[];
+		let handoff: HandoffResult;
+		let usedHandoff = true;
 		try {
 			const opened = await this.ensureLive(setupKey, instructionsKey, guide, tools, env.cwd, link.conversationId);
 			live = opened.live;
@@ -330,10 +334,12 @@ export class Conversation {
 			thinking = await this.configure(live, model, options);
 			const news = known ? messages.slice(link.seenThrough + 1) : messages;
 			const history = news.filter((message) => !active.includes(message) && !isWake(message));
-			blocks = promptBlocks(history, active, !known, uncertain);
+			handoff = buildHandoff(history, !known, uncertain, { maxChars: this.settings.handoffChars });
+			blocks = handoff.text ? [{ type: "text", text: handoff.text }, ...active.flatMap(userBlocks)] : active.flatMap(userBlocks);
 			// Extensions see the request, as with any provider, and may replace its prompt.
 			const replaced: any = await options?.onPayload?.({ sessionId: live.conversationId, prompt: blocks }, model);
 			if (replaced !== undefined) blocks = checkedPrompt(replaced);
+			usedHandoff = Boolean(handoff.text) && blocks.some((block) => block.type === "text" && block.text === handoff.text);
 			if (options?.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
 			// The hooks above can take time, and `agy` can change its model meanwhile.
 			if (this.live !== live || !live.acp.alive) throw new Error("Antigravity stopped before the message went out. Nothing was sent. Send it again.");
@@ -347,6 +353,11 @@ export class Conversation {
 		}
 		if (link.conversationId && !known) {
 			env.notify?.("Antigravity: started a new conversation and handed it this session's history.", "info");
+		}
+		const notice = usedHandoff ? handoffNotice(handoff) : undefined;
+		if (notice) {
+			this.settings.log(notice.text);
+			env.notify?.(notice.text, notice.kind);
 		}
 
 		const next = new Turn(this.turnHost(live), model);

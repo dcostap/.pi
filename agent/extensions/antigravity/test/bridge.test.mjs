@@ -291,6 +291,7 @@ const tests = {
 			const result = await pi.command({ type: "compact" }, 60_000);
 			assert.equal(result.success, false, JSON.stringify(result));
 			assert.match(result.error, /only as the session's agent/);
+			assert.match(result.error, /\/compact-with-model/);
 			assert.equal(prompts(w).length, 3);
 			const entries = (await pi.command({ type: "get_entries" })).data.entries;
 			assert.ok(!entries.some((entry) => entry.type === "compaction"), "the session changed");
@@ -1005,6 +1006,46 @@ ${guide.slice(0, 300)}`);
 			await pi.prompt("task");
 			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
 			assert.match(agyReceived(w, "session/new")[0].params._meta.antigravity.systemPrompt.append, /ROLE-TEXT/);
+		});
+	},
+
+	async "a compacted handoff over budget preserves Pi's summary, omits middle turns, and warns the user"() {
+		const w = world("handoff-summary", [answer("final")]);
+		writeFileSync(join(w.agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+		await withPi(w, { model: ECHO, envMore: { AGY_BRIDGE_HANDOFF_CHARS: "2600" } }, async (pi) => {
+			await pi.prompt("INIT-REQ build widget");
+			await pi.prompt("INIT-TWO refine details");
+			const compacted = await pi.command({ type: "compact" }, 60_000);
+			assert.equal(compacted.success, true, JSON.stringify(compacted));
+			for (let i = 1; i <= 8; i++) await pi.prompt(`POST-${i} ${"x".repeat(220)}`);
+			await pi.command({ type: "set_model", ...HYDROGEN });
+			const from = pi.events.length;
+			await pi.prompt("final");
+			const handoff = promptTexts(prompts(w).at(-1))[0];
+			assert.match(handoff, /<session_summary>[\s\S]*<\/session_summary>/);
+			assert.match(handoff, /left out for length/);
+			assert.match(handoff, /POST-8/);
+			assert.doesNotMatch(handoff, /POST-1 /);
+			const notices = pi.events.slice(from).filter((event) => event.type === "extension_ui_request" && event.method === "notify");
+			assert.ok(notices.some((event) => event.notifyType === "warning" && /session summary/.test(event.message) && /\/compact-with-model/.test(event.message)), JSON.stringify(notices));
+		});
+	},
+
+	async "an uncompacted fresh switch over budget pins the first request, keeps recent turns, and warns the user"() {
+		const w = world("handoff-fresh", [answer("continue")]);
+		await withPi(w, { model: ECHO, envMore: { AGY_BRIDGE_HANDOFF_CHARS: "2200" } }, async (pi) => {
+			await pi.prompt("ORIGINAL-GOAL migrate the router");
+			for (let i = 1; i <= 8; i++) await pi.prompt(`MID-${i} ${"y".repeat(220)}`);
+			await pi.command({ type: "set_model", ...HYDROGEN });
+			const from = pi.events.length;
+			await pi.prompt("continue");
+			const handoff = promptTexts(prompts(w).at(-1))[0];
+			assert.match(handoff, /ORIGINAL-GOAL migrate the router/);
+			assert.match(handoff, /MID-8/);
+			assert.doesNotMatch(handoff, /MID-1 /);
+			assert.match(handoff, /left out for length/);
+			const notices = pi.events.slice(from).filter((event) => event.type === "extension_ui_request" && event.method === "notify");
+			assert.ok(notices.some((event) => event.notifyType === "warning" && /omitted \d+ older/.test(event.message) && /\/compact-with-model/.test(event.message)), JSON.stringify(notices));
 		});
 	},
 };

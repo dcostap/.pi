@@ -29,7 +29,7 @@ import { listModels } from "./models.ts";
 const ROOT = join(getAgentDir(), "antigravity");
 const LOG = process.env.AGY_BRIDGE_LOG ?? (process.env.AGY_BRIDGE_DEBUG ? join(ROOT, "bridge.log") : undefined);
 const ONE_OFF_REFUSAL =
-	"Antigravity models run only as the session's agent, so pi cannot use them to summarize or compact. Nothing was changed. Switch to a model from another provider, then compact again.";
+	"Antigravity models run only as the session's agent, so pi cannot use them to summarize or compact. Nothing was changed. Use /compact-with-model, set /compaction-model, or switch to another provider to compact.";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 /** The custom message that starts a pi turn when `agy` works again on a parked turn. */
@@ -43,6 +43,8 @@ function log(text: string): void {
 	} catch {}
 }
 
+const parsedHandoffChars = Number(process.env.AGY_BRIDGE_HANDOFF_CHARS);
+
 const settings: BridgeSettings = {
 	geminiDir: process.env.AGY_BRIDGE_GEMINI_DIR ?? join(ROOT, "gemini"),
 	tipsDir: process.env.AGY_BRIDGE_TIPS_DIR ?? join(ROOT, "tips"),
@@ -50,6 +52,7 @@ const settings: BridgeSettings = {
 	relayMs: Number(process.env.AGY_BRIDGE_RELAY_MS) || 150_000,
 	idleMs: Number(process.env.AGY_BRIDGE_IDLE_MS) || 10 * 60_000,
 	quietMs: Number(process.env.AGY_BRIDGE_QUIET_MS) || 1_500,
+	handoffChars: Number.isFinite(parsedHandoffChars) && parsedHandoffChars > 0 ? Math.floor(parsedHandoffChars) : undefined,
 	log,
 };
 
