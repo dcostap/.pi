@@ -1,0 +1,408 @@
+// Integration tests: real pi in RPC mode, the bridge, and the fake `agy`. No quota used.
+// Run: node test/bridge.test.mjs [name filter]
+
+import assert from "node:assert/strict";
+import { chmodSync, readdirSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { agyReceived, ECHO, HYDROGEN, Pi, promptTexts, readJsonl, sleep, textOf, waitFor, world } from "./harness.mjs";
+
+const answer = (word) => ({ match: `^${word}$`, steps: [{ text: `answer ${word}` }, { context: 4000 }] });
+const assistants = (messages) => messages.filter((message) => message.role === "assistant");
+const lastAssistant = (messages) => assistants(messages).at(-1);
+const prompts = (w) => agyReceived(w, "session/prompt");
+const lastBlock = (entry) => promptTexts(entry).at(-1);
+
+async function withPi(w, options, body) {
+	const pi = new Pi(w, options);
+	try {
+		return await body(pi);
+	} finally {
+		const started = Date.now();
+		await pi.close();
+		if (Date.now() - started > 3_000) console.log(`  (pi took ${Date.now() - started}ms to exit)`);
+	}
+}
+
+const tests = {
+	async "a turn streams text, thinking and usage, and the guide holds no pi base prompt"() {
+		const w = world("basic", [{ match: "^one$", steps: [{ thought: "hmm" }, { text: "hello" }, { context: 5000 }] }, answer("two")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("one");
+			await pi.prompt("two");
+			const messages = await pi.messages();
+			const first = assistants(messages)[0];
+			assert.equal(first.stopReason, "stop");
+			assert.deepEqual(first.content.map((part) => part.type), ["thinking", "text"]);
+			assert.equal(first.usage.input, 200);
+			assert.equal(first.usage.cacheRead, 800);
+			assert.equal(first.usage.totalTokens, 5000);
+			const system = messages[0];
+			const guide = agyReceived(w, "session/new")[0].params._meta.antigravity.systemPrompt.append;
+			for (const name of ["preamble", "tools", "rules", "docs"]) {
+				const text = system.sections?.[name];
+				if (text) assert.ok(!guide.includes(text.trim().slice(0, 200)), `guide holds pi's ${name} section`);
+			}
+			assert.ok(!/inside pi/i.test(guide));
+			assert.match(guide, /<cwd>/);
+			assert.equal(agyReceived(w, "initialize")[0].params.clientInfo.name, "pi");
+			assert.equal(agyReceived(w, "session/new").length, 1);
+			assert.deepEqual(promptTexts(prompts(w)[1]), ["two"]);
+			const tools = readJsonl(w.agyLog).find((entry) => entry.event === "tools").tools;
+			assert.deepEqual(tools.sort(), ["await_result", "probe_tool", "slow_tool"]);
+			const config = agyReceived(w, "session/set_config_option").map((entry) => [entry.params.configId, entry.params.value]);
+			assert.deepEqual(config, [["model", "gemini-4-hydrogen"], ["thought_level", "medium"]]);
+		});
+	},
+
+	async "native actions and pi tools become pi tool rows with real results"() {
+		const w = world("tools", [
+			{
+				match: "^work$",
+				steps: [
+					{ text: "looking" },
+					{ native: { name: "view_file", title: "Read a.txt", output: "FILE CONTENTS", locations: [{ path: "a.txt" }] } },
+					{ native: { name: "run_command", kind: "execute", title: "Run false", output: "exit 1", status: "failed" } },
+					{ mcp: { tool: "probe_tool", args: { word: "zeta" }, say: true } },
+					{ text: " done" },
+				],
+			},
+		]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("work");
+			const messages = (await pi.messages()).filter((message) => message.role !== "system");
+			const shape = messages.map((message) => (message.role === "assistant" ? `A:${message.content.filter((part) => part.type === "toolCall").map((part) => part.name).join(",")}:${message.stopReason}` : message.role === "toolResult" ? `R:${message.toolName}:${message.isError ? "err" : "ok"}:${textOf(message.content)}` : `U:${textOf(message.content)}`));
+			assert.deepEqual(shape, [
+				"U:work",
+				"A:agy_action:toolUse",
+				"R:agy_action:ok:FILE CONTENTS",
+				"A:agy_action:toolUse",
+				"R:agy_action:err:exit 1",
+				"A:probe_tool:toolUse",
+				"R:probe_tool:ok:probe ok: zeta",
+				"A::stop",
+			]);
+			const all = assistants(messages);
+			for (const message of all.slice(0, -1)) assert.equal(message.usage.input + message.usage.cacheRead + message.usage.cacheWrite, 0, "intermediate messages carry no prompt tokens");
+			assert.equal(all.at(-1).usage.cacheRead, 800);
+			assert.match(textOf(all.at(-1).content), /tool said: probe ok: zeta done/);
+			assert.deepEqual(all[0].content.find((part) => part.type === "toolCall").arguments.paths, ["a.txt"]);
+			const permissions = readJsonl(w.agyLog).filter((entry) => entry.event === "permission");
+			assert.equal(permissions.length, 2);
+			assert.ok(permissions.every((entry) => entry.outcome.optionId === "allow"));
+		});
+	},
+
+	async "a long pi tool relays 'still running' and await_result gets its result"() {
+		const w = world("relay", [{ match: "^slow$", steps: [{ mcp: { tool: "slow_tool", args: { ms: 1200 }, awaitOnRelay: true, parallelAwait: true, say: true } }] }]);
+		await withPi(w, { envMore: { AGY_BRIDGE_RELAY_MS: "300" } }, async (pi) => {
+			await pi.prompt("slow");
+			const log = readJsonl(w.agyLog);
+			assert.match(log.find((entry) => entry.event === "mcp_result").result.content[0].text, /^still running: call_id=/);
+			const waits = log.filter((entry) => entry.event === "await_result");
+			const final = waits.at(-1).results;
+			assert.equal(final[0].content[0].text, "slow done after 1200ms");
+			assert.deepEqual(final[0], final[1]);
+			assert.match(textOf(lastAssistant(await pi.messages()).content), /tool said: slow done after 1200ms/);
+		});
+	},
+
+	async "a steer joins the running agy turn"() {
+		const w = world("steer", [{ match: "^go$", steps: [{ native: { delayMs: 400 } }, { waitForSteer: true }, { echoSteer: true }] }]);
+		await withPi(w, {}, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "go" });
+			const steer = await pi.command({ type: "steer", message: "EXTRA" });
+			assert.equal(steer.success, true);
+			await pi.waitEvent((event) => event.type === "agent_settled", { from });
+			assert.match(textOf(lastAssistant(await pi.messages()).content), /steer received: EXTRA/);
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+			assert.deepEqual(prompts(w).map(lastBlock), ["go", "EXTRA"]);
+		});
+	},
+
+	async "abort cancels the agy turn, and the next turn continues the conversation"() {
+		const w = world("abort", [{ match: "^hang$", steps: [{ text: "working" }, { waitForCancel: true }] }, answer("after")]);
+		await withPi(w, {}, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "hang" });
+			await pi.waitEvent((event) => event.type === "message_update" && event.assistantMessageEvent?.type === "text_delta", { from });
+			await pi.command({ type: "abort" });
+			await waitFor(() => agyReceived(w, "session/cancel").length === 1, 5_000, "session/cancel");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "aborted");
+			await pi.prompt("after");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+			assert.equal(agyReceived(w, "session/new").length, 1);
+			assert.deepEqual(prompts(w).map(lastBlock), ["hang", "after"]);
+		});
+	},
+
+	async "a program that dies after accepting a prompt gives an uncertain error and nothing is resent"() {
+		const w = world("disconnect", [{ match: "^die now$", steps: [{ text: "partial" }, { native: { name: "run_command", title: "Run deploy", noFinish: true } }, { waitMs: 100 }, { exit: 3 }] }, answer("next")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("die now", { timeoutMs: 60_000 });
+			await sleep(3_000);
+			const messages = await pi.messages();
+			const action = messages.find((message) => message.role === "toolResult" && message.toolName === "agy_action");
+			assert.ok(action?.isError);
+			assert.match(textOf(action.content), /may or may not have run/);
+			const last = lastAssistant(messages);
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /Nothing was sent again/);
+			assert.equal(prompts(w).filter((entry) => lastBlock(entry) === "die now").length, 1, "the lost prompt was sent again");
+			await pi.prompt("next");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+			assert.equal(prompts(w).filter((entry) => lastBlock(entry) === "die now").length, 1);
+			assert.equal(lastBlock(prompts(w).at(-1)), "next");
+		});
+	},
+
+	async "pi's automatic retry never sends a failed turn to agy again"() {
+		const w = world("retry", [
+			{ match: "^limit$", noUsage: true, steps: [{ text: "Error: 429 RESOURCE_EXHAUSTED" }] },
+			{ match: "^crash$", steps: [{ text: "partial" }, { exit: 3, stderr: "socket hang up: connection reset by peer" }] },
+			answer("next"),
+		]);
+		await withPi(w, {}, async (pi) => {
+			for (const word of ["limit", "crash"]) {
+				await pi.prompt(word, { timeoutMs: 60_000 });
+				await sleep(3_000);
+				assert.equal(prompts(w).filter((entry) => lastBlock(entry) === word).length, 1, `${word} was sent again`);
+				const messages = await pi.messages();
+				assert.equal(lastAssistant(messages).stopReason, "error", JSON.stringify(messages.map((message) => [message.role, message.stopReason, textOf(message.content).slice(0, 80)])));
+			}
+			const retries = pi.events.filter((event) => event.type === "auto_retry_start").length;
+			console.log(`  (pi attempted ${retries} automatic retries; the bridge refused them)`);
+			await pi.prompt("next");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+	},
+
+	async "a restarted pi resumes the same native conversation without a handoff"() {
+		const w = world("restart", [answer("one"), answer("two")]);
+		const file = await withPi(w, {}, async (pi) => {
+			await pi.prompt("one");
+			return (await pi.state()).sessionFile;
+		});
+		await withPi(w, { session: file }, async (pi) => {
+			await pi.prompt("two");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+		const opened = agyReceived(w, "session/new");
+		const resumed = agyReceived(w, "session/resume");
+		assert.equal(opened.length, 1);
+		assert.equal(resumed.length, 1);
+		assert.equal(resumed[0].params.sessionId, opened[0].params ? prompts(w)[0].params.sessionId : undefined);
+		assert.deepEqual(promptTexts(prompts(w)[1]), ["two"]);
+	},
+
+	async "a rewind in the session tree starts a new conversation with only the branch's history"() {
+		const w = world("rewind", [answer("A"), answer("B"), answer("C"), answer("D")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A");
+			await pi.prompt("B");
+			const entries = (await pi.command({ type: "get_entries" })).data.entries;
+			const answerA = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message.content) === "answer A");
+			const answerB = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message.content) === "answer B");
+			await pi.prompt(`/test-goto ${answerA.id}`);
+			await pi.prompt("C");
+			const opened = agyReceived(w, "session/new");
+			assert.equal(opened.length, 2);
+			const c = prompts(w).at(-1);
+			assert.notEqual(c.params.sessionId, prompts(w)[0].params.sessionId);
+			const handoff = promptTexts(c)[0];
+			assert.match(handoff, /answer A/);
+			assert.doesNotMatch(handoff, /answer B/);
+			assert.equal(lastBlock(c), "C");
+			// Back on B's branch, the first conversation is still at its tip.
+			await pi.prompt(`/test-goto ${answerB.id}`);
+			await pi.prompt("D");
+			const d = prompts(w).at(-1);
+			assert.equal(d.params.sessionId, prompts(w)[0].params.sessionId);
+			assert.deepEqual(promptTexts(d), ["D"]);
+		});
+	},
+
+	async "a forked session file starts a new conversation with only the branch's history"() {
+		const w = world("fork", [answer("A"), answer("B"), answer("C")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A");
+			await pi.prompt("B");
+			const entries = (await pi.command({ type: "get_entries" })).data.entries;
+			const userB = entries.find((entry) => entry.type === "message" && entry.message.role === "user" && textOf(entry.message.content) === "B");
+			const forked = await pi.command({ type: "fork", entryId: userB.id });
+			assert.equal(forked.success, true);
+			await pi.prompt("C");
+			const c = prompts(w).at(-1);
+			assert.notEqual(c.params.sessionId, prompts(w)[0].params.sessionId);
+			assert.match(promptTexts(c)[0], /answer A/);
+			assert.doesNotMatch(promptTexts(c)[0], /answer B/);
+		});
+	},
+
+	async "a crash during a turn makes the next pi start a new conversation"() {
+		const w = world("crash", [answer("A"), { match: "^slow$", steps: [{ text: "native B started" }, { waitMs: 4_000 }, { text: "late" }] }, answer("C")]);
+		const pi = new Pi(w);
+		await pi.prompt("A");
+		const file = (await pi.state()).sessionFile;
+		await pi.command({ type: "prompt", message: "slow" });
+		await waitFor(() => prompts(w).length === 2, 10_000, "the second prompt");
+		await pi.kill();
+		await withPi(w, { session: file }, async (next) => {
+			await next.prompt("C", { timeoutMs: 60_000 });
+			const c = prompts(w).at(-1);
+			assert.equal(agyReceived(w, "session/resume").length, 0, "resumed a conversation that moved on");
+			assert.notEqual(c.params.sessionId, prompts(w)[0].params.sessionId);
+			assert.match(promptTexts(c)[0], /answer A/);
+		});
+	},
+
+	async "switching to another model and back keeps a real transcript and hands over the news"() {
+		const w = world("switch", [{ match: "^A$", steps: [{ native: { name: "view_file", title: "Read a.txt", output: "FILE CONTENTS" } }, { text: "answer A" }] }, answer("back")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A");
+			await pi.command({ type: "set_model", ...ECHO });
+			await pi.prompt("hello echo");
+			await pi.prompt('FAKE_CALL probe_tool {"word":"w"}');
+			const seen = readJsonl(w.modelLog);
+			const first = seen[0];
+			assert.ok(!first.tools.includes("agy_action"), "agy_action reached another model's tool list");
+			assert.ok(first.messages.some((message) => message.role === "toolResult" && message.toolName === "agy_action" && message.text === "FILE CONTENTS"));
+			assert.ok(first.messages.some((message) => message.provider === "antigravity" && message.text === "answer A"));
+			await pi.command({ type: "set_model", ...HYDROGEN });
+			await pi.prompt("back");
+			const back = prompts(w).at(-1);
+			assert.equal(back.params.sessionId, prompts(w)[0].params.sessionId);
+			const [handoff, words] = promptTexts(back);
+			assert.match(handoff, /did not see/);
+			assert.match(handoff, /fake: hello echo/);
+			assert.match(handoff, /probe ok: w/);
+			assert.doesNotMatch(handoff, /answer A/);
+			assert.equal(words, "back");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+	},
+
+	async "compaction with an Antigravity model is refused and never reaches agy"() {
+		const w = world("compact", [answer("A"), answer("B"), answer("C")]);
+		writeFileSync(join(w.agentDir, "settings.json"), JSON.stringify({ compaction: { keepRecentTokens: 1 } }));
+		await withPi(w, {}, async (pi) => {
+			for (const word of ["A", "B", "C"]) await pi.prompt(word);
+			const result = await pi.command({ type: "compact" }, 60_000);
+			assert.equal(result.success, false, JSON.stringify(result));
+			assert.match(result.error, /only as the session's agent/);
+			assert.equal(prompts(w).length, 3);
+		});
+	},
+
+	async "a conversation that agy moves to a non-Gemini model stops"() {
+		const w = world("guard", [{ match: "^go$", steps: [{ text: "x" }, { switchModel: "claude-x" }, { waitMs: 300 }, { text: "more" }] }]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("go");
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /Gemini models only/);
+		});
+		const forced = world("guard2", [answer("go")], { forceModel: "claude-x" });
+		await withPi(forced, {}, async (pi) => {
+			await pi.prompt("go");
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /did not switch/);
+			assert.equal(prompts(forced).length, 0);
+		});
+	},
+
+	async "work agy starts on its own between turns is cancelled and the program stops"() {
+		const w = world("idle", [{ match: "^idle$", steps: [{ text: "ok" }, { afterEnd: { delayMs: 300 } }] }, answer("next")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("idle");
+			await waitFor(() => agyReceived(w, "session/cancel").length === 1, 5_000, "session/cancel");
+			const before = assistants(await pi.messages()).length;
+			await pi.prompt("next");
+			const messages = await pi.messages();
+			assert.equal(assistants(messages).length, before + 1, "the check-in reached the session");
+			assert.ok(!messages.some((message) => textOf(message.content).includes("checking in")));
+			assert.equal(agyReceived(w, "session/resume").length, 1, "the next turn should resume in a new program");
+		});
+	},
+
+	async "permissions: one-time grants inside a turn only, never persistent, nothing when idle"() {
+		const w = world("permission", [
+			{
+				match: "^go$",
+				steps: [
+					{ native: { name: "run_command", title: "Run once", output: "ran" } },
+					{ native: { name: "run_command", title: "Run always", output: "ran", options: [{ optionId: "always", name: "Always allow", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }] } },
+					{ native: { name: "run_command", title: "Run only always", output: "ran", options: [{ optionId: "always", name: "Always allow", kind: "allow_always" }] } },
+					{ text: "done" },
+					{ afterEnd: { delayMs: 300, permission: true } },
+				],
+			},
+		]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("go");
+			await waitFor(() => readJsonl(w.agyLog).filter((entry) => entry.event === "permission").length === 4, 5_000, "four permission answers");
+			const outcomes = readJsonl(w.agyLog).filter((entry) => entry.event === "permission").map((entry) => entry.outcome.outcome === "selected" ? entry.outcome.optionId : entry.outcome.outcome);
+			assert.deepEqual(outcomes, ["allow", "deny", "cancelled", "cancelled"]);
+			await waitFor(() => agyReceived(w, "session/cancel").length === 1, 5_000, "session/cancel for the idle request");
+		});
+	},
+
+	async "an abort while the bridge configures agy sends no prompt and keeps the conversation"() {
+		const w = world("configabort", [answer("A"), answer("B"), answer("after")], { configDelayMs: 1_500 });
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A", { timeoutMs: 60_000 });
+			await pi.command({ type: "set_thinking_level", level: "high" });
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "B" });
+			await waitFor(() => agyReceived(w, "session/set_config_option").length === 3, 10_000, "the delayed thought_level change");
+			await pi.command({ type: "abort" });
+			await pi.waitEvent((event) => event.type === "agent_settled", { from });
+			await sleep(2_000);
+			assert.deepEqual(prompts(w).map(lastBlock), ["A"]);
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "aborted");
+			await pi.prompt("after", { timeoutMs: 60_000 });
+			assert.equal(agyReceived(w, "session/new").length, 1, "the abort lost the conversation");
+			assert.equal(lastBlock(prompts(w).at(-1)), "after");
+		});
+	},
+
+	async "a tip that cannot be claimed starts a new conversation"() {
+		const w = world("readonly", [answer("A"), answer("B")]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("A");
+			const tips = join(w.root, "tips");
+			for (const name of readdirSync(tips)) chmodSync(join(tips, name), 0o444);
+			await pi.prompt("B");
+			assert.equal(agyReceived(w, "session/new").length, 2);
+			assert.match(promptTexts(prompts(w).at(-1))[0], /answer A/);
+			for (const name of readdirSync(tips)) chmodSync(join(tips, name), 0o666);
+		});
+	},
+
+	async "a subagent-style launch works and its appended prompt reaches the guide"() {
+		const w = world("subagent", [answer("task")]);
+		const file = join(w.root, "role.md");
+		writeFileSync(file, "ROLE-TEXT: you review code.");
+		await withPi(w, { args: ["--append-system-prompt", file, "--no-context-files"] }, async (pi) => {
+			await pi.prompt("task");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+			assert.match(agyReceived(w, "session/new")[0].params._meta.antigravity.systemPrompt.append, /ROLE-TEXT/);
+		});
+	},
+};
+
+const filter = process.argv[2];
+let failed = 0;
+for (const [name, test] of Object.entries(tests)) {
+	if (filter && !name.includes(filter)) continue;
+	const started = Date.now();
+	try {
+		await test();
+		console.log(`ok   ${name} (${Date.now() - started}ms)`);
+	} catch (error) {
+		failed++;
+		console.log(`FAIL ${name}\n${error.stack}`);
+	}
+}
+process.exitCode = failed ? 1 : 0;

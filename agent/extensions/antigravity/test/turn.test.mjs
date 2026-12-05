@@ -1,0 +1,186 @@
+// Unit tests for Turn, with a scripted host and a recording stream. Run: node test/turn.test.mjs
+
+import assert from "node:assert/strict";
+import { Turn } from "../turn.ts";
+
+const MODEL = { id: "gemini-4-hydrogen", api: "antigravity", provider: "antigravity" };
+
+function host(overrides = {}) {
+	const prompts = [];
+	const value = {
+		conversationId: "conv1",
+		relayMs: 200,
+		prompts,
+		tips: [],
+		cancelled: 0,
+		log: () => {},
+		prompt(blocks) {
+			return new Promise((resolve, reject) => prompts.push({ blocks, resolve, reject }));
+		},
+		cancel() {
+			value.cancelled++;
+		},
+		stopProcess() {},
+		tip(token) {
+			value.tips.push(token);
+		},
+		...overrides,
+	};
+	return value;
+}
+
+function stream() {
+	const events = [];
+	let ended;
+	const done = new Promise((resolve) => (ended = resolve));
+	return {
+		events,
+		done,
+		push(event) {
+			events.push(event);
+		},
+		end() {
+			ended();
+		},
+		final() {
+			return events.find((event) => event.type === "done" || event.type === "error");
+		},
+	};
+}
+
+const tests = {
+	async "an action without a final update is released when agy ends the turn"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.actionStarted({ toolCallId: "n1", name: "run_command", title: "Run", status: "pending" });
+		await first.done;
+		const call = first.final().message.content.find((part) => part.type === "toolCall");
+		assert.equal(call.name, "agy_action");
+		const waiting = turn.waitAction(call.id, undefined);
+		h.prompts[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 10, outputTokens: 1 } });
+		const action = await waiting;
+		assert.equal(action.done, true);
+		assert.equal(action.isError, true);
+		assert.match(action.output, /may or may not have run/);
+		// pi comes back with the result; the queued end drains.
+		const second = stream();
+		turn.attach(second, MODEL, undefined);
+		await second.done;
+		assert.equal(second.final().type, "done");
+		assert.equal(second.final().reason, "stop");
+	},
+
+	async "two waits for one relayed call share the result"() {
+		const h = host({ relayMs: 50 });
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		const call = turn.toolCall("slow_tool", { ms: 1 });
+		await first.done;
+		const id = first.final().message.content.find((part) => part.type === "toolCall").id;
+		const relayed = await call;
+		assert.match(relayed.content[0].text, /still running: call_id=/);
+		const a = turn.awaitResult(id);
+		const b = turn.awaitResult(id);
+		turn.deliver(id, { content: [{ type: "text", text: "slow result" }] });
+		const [ra, rb] = await Promise.all([a, b]);
+		assert.equal(ra.content[0].text, "slow result");
+		assert.equal(rb.content[0].text, "slow result");
+	},
+
+	async "a rejected steer is not hidden by the superseded prompt's answer"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.send([{ type: "text", text: "steer" }]);
+		h.prompts[0].resolve({ stopReason: "end_turn" });
+		h.prompts[1].reject(new Error("steer refused"));
+		await first.done;
+		assert.equal(first.final().type, "error");
+		assert.match(first.final().error.errorMessage, /steer refused/);
+	},
+
+	async "a successful steer ends the turn with the steer's usage"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.send([{ type: "text", text: "steer" }]);
+		turn.text("text", "answer");
+		h.prompts[0].resolve({ stopReason: "end_turn" });
+		h.prompts[1].resolve({ stopReason: "end_turn", usage: { inputTokens: 100, cachedReadTokens: 60, outputTokens: 5 } });
+		await first.done;
+		const final = first.final();
+		assert.equal(final.type, "done");
+		assert.equal(final.message.usage.input, 40);
+		assert.equal(final.message.usage.cacheRead, 60);
+	},
+
+	async "a lost program ends the turn as uncertain and never prompts again"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.text("text", "partial");
+		turn.lost("Antigravity stopped.");
+		h.prompts[0].reject(new Error("Antigravity stopped."));
+		await first.done;
+		assert.equal(first.final().type, "error");
+		assert.match(first.final().error.errorMessage, /Nothing was sent again/);
+		assert.equal(h.prompts.length, 1);
+	},
+
+	async "the tip is written only when the turn's last message ends"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.actionStarted({ toolCallId: "n1", name: "view_file", title: "Read", status: "pending" });
+		await first.done;
+		assert.deepEqual(h.tips, []);
+		turn.actionUpdated({ toolCallId: "n1", status: "completed", content: [{ type: "content", content: { type: "text", text: "x" } }] });
+		const second = stream();
+		turn.attach(second, MODEL, undefined);
+		h.prompts[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } });
+		await second.done;
+		assert.equal(h.tips.length, 1);
+		assert.equal(second.final().message.responseId, `agy:conv1:${h.tips[0]}`);
+	},
+
+	async "an abort between messages tips the last message pi received"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.actionStarted({ toolCallId: "n1", name: "view_file", title: "Read", status: "pending" });
+		await first.done;
+		turn.abort();
+		assert.equal(h.cancelled, 1);
+		assert.equal(first.final().message.responseId, `agy:conv1:${h.tips[0]}`);
+	},
+};
+
+// The bridge unrefs its timers; pi keeps the process alive, so the tests must too.
+const keepAlive = setInterval(() => {}, 1_000);
+let failed = 0;
+for (const [name, test] of Object.entries(tests)) {
+	try {
+		await test();
+		console.log(`ok   ${name}`);
+	} catch (error) {
+		failed++;
+		console.log(`FAIL ${name}\n${error.stack}`);
+	}
+}
+clearInterval(keepAlive);
+process.exitCode = failed ? 1 : 0;
