@@ -751,6 +751,81 @@ ${guide.slice(0, 300)}`);
 		});
 	},
 
+	async "a one-off call while pi prepares a turn neither reaches agy nor blocks the turn"() {
+		const w = world("oneoffrace", [answer("hi")]);
+		await withPi(w, { envMore: { FAKE_ONEOFF_IN_LOOP: "1" } }, async (pi) => {
+			await pi.prompt("hi");
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "stop", last.errorMessage);
+			const result = readJsonl(w.modelLog).find((entry) => entry.oneoff);
+			assert.equal(result.oneoff, "error");
+		});
+		assert.deepEqual(prompts(w).map(lastBlock), ["hi"]);
+	},
+
+	async "a model switch during a tool call stops the native turn"() {
+		const w = world("switchtool", [{ match: "^go$", steps: [{ mcp: { tool: "slow_tool", args: { ms: 1_500 } } }, { text: "done" }] }]);
+		await withPi(w, { envMore: { AGY_BRIDGE_RELAY_MS: "300" } }, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "go" });
+			await pi.waitEvent((event) => event.type === "tool_execution_start", { from });
+			await pi.command({ type: "set_model", provider: "antigravity", modelId: "neon" });
+			await pi.waitEvent((event) => event.type === "agent_settled", { from });
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /turn is over/);
+		});
+		assert.equal(agyReceived(w, "session/cancel").length, 1, "the native turn went on");
+		assert.deepEqual(prompts(w).map(lastBlock), ["go"]);
+	},
+
+	async "extensions see and may replace a steer, and a replacement needs complete blocks"() {
+		const w = world("steerpayload", [{ match: "^REPLACED$", steps: [{ native: { delayMs: 400 } }, { waitForSteer: true }, { echoSteer: true }] }]);
+		await withPi(w, { envMore: { FAKE_PAYLOAD: "replace" } }, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "go" });
+			assert.equal((await pi.command({ type: "steer", message: "EXTRA" })).success, true);
+			await pi.waitEvent((event) => event.type === "agent_settled", { from });
+		});
+		assert.ok(!prompts(w).some((entry) => JSON.stringify(entry).includes("EXTRA")), "the steer skipped the hook");
+		assert.ok(readJsonl(w.payloadLog).some((payload) => payload.toolResults && payload.prompt), "the hook never saw the steer");
+		const bad = world("badimage", [answer("hi")]);
+		await withPi(bad, { envMore: { FAKE_PAYLOAD: "badimage" } }, async (pi) => {
+			await pi.prompt("hi");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /cannot send/);
+		});
+		assert.equal(prompts(bad).length, 0);
+	},
+
+	async "after a crash during a tool call, the instruction goes back marked as unknown"() {
+		const w = world("crashtool", [{ match: "^X$", steps: [{ mcp: { tool: "slow_tool", args: { ms: 5_000 } } }, { text: "done" }] }, answer("C")]);
+		const pi = new Pi(w, { envMore: { AGY_BRIDGE_RELAY_MS: "300" } });
+		const from = pi.events.length;
+		await pi.command({ type: "prompt", message: "X" });
+		await pi.waitEvent((event) => event.type === "tool_execution_start", { from });
+		const file = (await pi.state()).sessionFile;
+		await pi.kill();
+		await withPi(w, { session: file }, async (next) => {
+			await next.prompt("C", { timeoutMs: 30_000 });
+		});
+		const [handoff, ...rest] = promptTexts(prompts(w).at(-1));
+		assert.deepEqual(rest, ["C"]);
+		assert.match(handoff, /<user>\s*X\s*<\/user>\s*<note>[^<]*result is unknown/);
+	},
+
+	async "pi's stream observers finish before pi sees the turn end"() {
+		const w = world("observer", [{ match: "^go$", steps: [{ thought: "hmm" }, { text: "one" }, { text: " two" }] }]);
+		await withPi(w, { envMore: { FAKE_OBSERVER: "1" } }, async (pi) => {
+			await pi.prompt("go");
+			assert.equal(textOf(lastAssistant(await pi.messages()).content), "one two");
+		});
+		const log = readJsonl(w.modelLog);
+		const observed = log.filter((entry) => entry.observed);
+		const turnEnd = log.find((entry) => entry.turnEnd).turnEnd;
+		assert.equal(observed.length, 3);
+		assert.ok(observed.every((entry) => entry.at <= turnEnd), "an observer finished after the turn ended");
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");

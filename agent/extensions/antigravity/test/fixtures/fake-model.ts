@@ -6,6 +6,7 @@
 // every context it receives to FAKE_MODEL_LOG.
 
 import { appendFileSync } from "node:fs";
+import { EOL } from "node:os";
 import { createAssistantMessageEventStream, getCurrentTools } from "@earendil-works/pi-ai";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Type } from "typebox";
@@ -127,6 +128,32 @@ export default function (pi: ExtensionAPI) {
 		if (process.env.FAKE_PAYLOAD === "slow") await new Promise((resolve) => setTimeout(resolve, 3_000));
 		if (process.env.FAKE_PAYLOAD === "replace") return { ...payload, prompt: [{ type: "text", text: "REPLACED" }] };
 		if (process.env.FAKE_PAYLOAD === "invalid") return { ...payload, prompt: "not blocks" };
+		if (process.env.FAKE_PAYLOAD === "badimage") return { ...payload, prompt: [{ type: "image" }] };
+	});
+
+	// A one-off call that another extension starts while pi prepares an agent-loop call.
+	let oneoffFired = false;
+	pi.on("context_with_system", async (_event: any, ctx: any) => {
+		if (!process.env.FAKE_ONEOFF_IN_LOOP || oneoffFired) return;
+		oneoffFired = true;
+		const model = ctx.modelRegistry.find("antigravity", "hydrogen");
+		const answer = await ctx.modelRegistry.complete(
+			model,
+			{ systemPrompt: "Name it.", messages: [{ role: "user", content: [{ type: "text", text: "ONLY A TITLE" }], timestamp: Date.now() }] },
+			{ sessionId: ctx.sessionManager.getSessionId() },
+		);
+		if (process.env.FAKE_MODEL_LOG) appendFileSync(process.env.FAKE_MODEL_LOG, JSON.stringify({ oneoff: answer.stopReason, error: answer.errorMessage }) + EOL);
+	});
+
+	// A slow stream observer, and the turn end it must come before.
+	pi.on("provider_stream_event", async (event: any) => {
+		if (!process.env.FAKE_OBSERVER || event.provider !== "antigravity") return;
+		const kind = event.data?.update?.sessionUpdate;
+		await new Promise((resolve) => setTimeout(resolve, 150));
+		if (process.env.FAKE_MODEL_LOG) appendFileSync(process.env.FAKE_MODEL_LOG, JSON.stringify({ observed: kind, at: Date.now() }) + EOL);
+	});
+	pi.on("turn_end", () => {
+		if (process.env.FAKE_OBSERVER && process.env.FAKE_MODEL_LOG) appendFileSync(process.env.FAKE_MODEL_LOG, JSON.stringify({ turnEnd: Date.now() }) + EOL);
 	});
 
 	// Moves the session leaf, like /tree, for the branch tests.

@@ -18,6 +18,8 @@ const OPEN_WAIT_MS = 120_000;
 // it twice, so the bridge refuses it. This text matches none of pi's retry patterns.
 const NO_RESEND =
 	"Antigravity: pi tried to send this turn again after it failed. The bridge does not send a turn twice, because the first attempt may have run. Send a new message to continue.";
+const NO_MESSAGE =
+	"Antigravity: this Antigravity turn is over, so the tool results cannot go back to it. Send a new message to continue.";
 const NOT_RECORDED = "Antigravity: the bridge could not record this message on disk, so it did not send it. Check that pi can write to its antigravity folder.";
 const NO_MIRROR =
 	"Antigravity needs pi's agy_action tool, which shows Antigravity's own actions. It is not active in this session (for example because of --tools). Nothing was sent.";
@@ -102,6 +104,18 @@ function toolResultOf(message: any): McpResult {
 	return { content, isError: message.isError === true };
 }
 
+/** An extension's replacement prompt, if the bridge can send it as it is. */
+function checkedPrompt(replaced: any): Record<string, unknown>[] {
+	const prompt = replaced?.prompt;
+	const valid = (block: any) =>
+		(block?.type === "text" && typeof block.text === "string") ||
+		(block?.type === "image" && typeof block.data === "string" && block.data.length > 0 && typeof block.mimeType === "string" && block.mimeType.startsWith("image/"));
+	if (!Array.isArray(prompt) || prompt.length === 0 || !prompt.every(valid)) {
+		throw new Error("An extension changed the Antigravity request into one the bridge cannot send. Nothing was sent.");
+	}
+	return prompt;
+}
+
 /** Replaces a file in one step, so a crash leaves the old or the new content, never a part. */
 function writeAtomic(path: string, text: string): void {
 	const temp = `${path}.${process.pid}.tmp`;
@@ -130,12 +144,18 @@ export class Conversation {
 	private idle: NodeJS.Timeout | undefined;
 	/** The user messages that reached `agy` in this pi session, kept on disk. */
 	private readonly sent = new Set<string>();
+	/** Sent messages whose turn did not end in pi yet. After a crash, their result is unknown. */
+	private readonly open = new Set<string>();
+	/** Notifications, prompt answers and permission requests, handled one at a time in order. */
+	private events: Promise<void> = Promise.resolve();
 	/** The record on disk exists but cannot be read: sending could repeat a message. */
 	private sentUnreadable = false;
 	/** The current provider call, for pi's stream event hook. */
 	private call: { model: Model<any>; options: SimpleStreamOptions | undefined } | undefined;
 	/** Provider calls in progress. The idle timer waits for them. */
 	private calls = 0;
+	/** The pi model (provider/id) the current turn runs for. */
+	private turnModel: string | undefined;
 
 	constructor(readonly piSessionId: string, private readonly settings: BridgeSettings) {
 		this.server = new ToolServer((name, args) => this.onToolCall(name, args));
@@ -165,9 +185,20 @@ export class Conversation {
 			while (last >= 0 && messages[last].role === "user") last--;
 			const results: any[] = [];
 			for (let i = last; i >= 0 && messages[i].role === "toolResult"; i--) results.unshift(messages[i]);
-			if (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId))) {
-				await options?.onPayload?.({ sessionId: this.live?.conversationId, toolResults: results.map((result) => result.toolCallId) }, model);
+			// Only the model the turn started on continues it.
+			if (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId)) && this.turnModel === `${model.provider}/${model.id}`) {
+				const toolResults = results.map((result) => result.toolCallId);
 				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)));
+				let blocks = steers.flatMap(userBlocks);
+				// Extensions see each request. A steer is a prompt, so they may replace it too.
+				try {
+					const replaced: any = await options?.onPayload?.(steers.length > 0 ? { sessionId: this.live?.conversationId, prompt: blocks, toolResults } : { sessionId: this.live?.conversationId, toolResults }, model);
+					if (steers.length > 0 && replaced !== undefined) blocks = checkedPrompt(replaced);
+				} catch (error) {
+					// The turn cannot go on without these results: stop it in `agy` too.
+					turn.abort();
+					throw error;
+				}
 				// A steer is a new prompt: it goes out only on the chosen model.
 				const live = this.live;
 				if (steers.length > 0 && !turn.over && (!live || !live.acp.alive || live.reported !== live.model)) {
@@ -175,8 +206,11 @@ export class Conversation {
 					turn.attach(stream, model, options?.signal);
 					return;
 				}
-				if (steers.length > 0 && !this.recordSent(steers)) throw new Error(NOT_RECORDED);
-				for (const steer of steers) turn.send(userBlocks(steer));
+				if (steers.length > 0 && !this.recordSent(steers)) {
+					turn.abort();
+					throw new Error(NOT_RECORDED);
+				}
+				if (blocks.length > 0) turn.send(blocks);
 				for (const result of results) turn.deliver(result.toolCallId, toolResultOf(result));
 				turn.attach(stream, model, options?.signal);
 				return;
@@ -203,9 +237,10 @@ export class Conversation {
 		const active = trailing.filter((message) => !this.sent.has(sentKey(message)));
 		if (active.length === 0) {
 			this.settings.log(trailing.length > 0 ? "refused a resend of a turn that already reached agy" : "refused a call with no new user message");
-			throw new Error(NO_RESEND);
+			throw new Error(trailing.length > 0 ? NO_RESEND : NO_MESSAGE);
 		}
-		const uncertain = new Set(trailing.filter((message) => this.sent.has(sentKey(message))));
+		// Sent before, without an end in pi (a crash, or a retry): the result is unknown.
+		const uncertain = new Set(messages.filter((message) => message.role === "user" && !active.includes(message) && (this.open.has(sentKey(message)) || trailing.includes(message))));
 		if (env.mirror === false) throw new Error(NO_MIRROR);
 
 		const systemMessage = getCurrentSystemMessage(context.messages);
@@ -252,13 +287,7 @@ export class Conversation {
 			blocks = promptBlocks(history, active, !known, uncertain);
 			// Extensions see the request, as with any provider, and may replace its prompt.
 			const replaced: any = await options?.onPayload?.({ sessionId: live.conversationId, prompt: blocks }, model);
-			if (replaced !== undefined) {
-				const prompt = replaced?.prompt;
-				if (!Array.isArray(prompt) || prompt.length === 0 || !prompt.every((block: any) => block?.type === "text" || block?.type === "image")) {
-					throw new Error("An extension changed the Antigravity request into one the bridge cannot send. Nothing was sent.");
-				}
-				blocks = prompt;
-			}
+			if (replaced !== undefined) blocks = checkedPrompt(replaced);
 			if (options?.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
 			// The hooks above can take time, and `agy` can change its model meanwhile.
 			if (this.live !== live || !live.acp.alive) throw new Error("Antigravity stopped before the message went out. Nothing was sent. Send it again.");
@@ -277,13 +306,30 @@ export class Conversation {
 		const next = new Turn(this.turnHost(live), model);
 		next.thinkingLevel = thinking;
 		this.turn = next;
+		this.turnModel = `${model.provider}/${model.id}`;
 		next.attach(stream, model, options?.signal);
 		next.send(blocks);
 		void next.finished.then(() => {
+			// The turn ended in pi: what it sent has a known result now.
+			this.closeSent();
 			if (this.turn !== next) return;
 			this.turn = undefined;
 			this.armIdle();
 		});
+	}
+
+	/**
+	 * Runs ACP events one at a time, in the order they came. Each step starts after the
+	 * earlier steps and their callbacks finished, so a stream observer that pi awaits
+	 * cannot reorder what pi shows, and a permission request sees the prompts that ended.
+	 */
+	private inOrder<T>(step: () => T | Promise<T>): Promise<T> {
+		const run = this.events.then(() => new Promise<void>((resolve) => setImmediate(resolve))).then(step);
+		this.events = run.then(
+			() => {},
+			() => {},
+		);
+		return run;
 	}
 
 	/** Closes `agy` after a while without a turn. */
@@ -302,16 +348,29 @@ export class Conversation {
 
 	/** Adds user messages to the session's record of what reached `agy`, on disk first. */
 	private recordSent(messages: any[]): boolean {
-		const keys = [...new Set([...this.sent, ...messages.map(sentKey)])];
+		const keys = messages.map(sentKey);
+		if (!this.saveSent(new Set([...this.sent, ...keys]), new Set([...this.open, ...keys]))) return false;
+		for (const key of keys) {
+			this.sent.add(key);
+			this.open.add(key);
+		}
+		return true;
+	}
+
+	private closeSent(): void {
+		if (this.open.size === 0) return;
+		if (this.saveSent(this.sent, new Set())) this.open.clear();
+	}
+
+	private saveSent(sent: Set<string>, open: Set<string>): boolean {
 		try {
 			mkdirSync(this.settings.tipsDir, { recursive: true });
-			writeAtomic(this.sentFile(), JSON.stringify(keys));
+			writeAtomic(this.sentFile(), JSON.stringify({ sent: [...sent], open: [...open] }));
+			return true;
 		} catch (error) {
 			this.settings.log(`could not record sent messages: ${String(error)}`);
 			return false;
 		}
-		for (const key of keys) this.sent.add(key);
-		return true;
 	}
 
 	private sentFile(): string {
@@ -328,12 +387,25 @@ export class Conversation {
 			return;
 		}
 		try {
-			const keys = JSON.parse(text);
-			if (!Array.isArray(keys) || !keys.every((key) => typeof key === "string")) throw new Error("not a list of keys");
-			for (const key of keys) this.sent.add(key);
+			const record = JSON.parse(text);
+			const keys = (list: unknown): string[] => {
+				if (!Array.isArray(list) || !list.every((key) => typeof key === "string")) throw new Error("not a list of keys");
+				return list;
+			};
+			// The first version of the record was a plain list of sent messages.
+			for (const key of keys(Array.isArray(record) ? record : record?.sent)) this.sent.add(key);
+			for (const key of keys(Array.isArray(record) ? [] : record?.open)) this.open.add(key);
 		} catch {
 			this.sentUnreadable = true;
 		}
+	}
+
+	/** pi moved to another model. An open turn of the old one cannot go on: stop it in `agy`. */
+	modelChanged(model: Model<any>): void {
+		const turn = this.turn;
+		if (!turn || turn.over || this.turnModel === `${model.provider}/${model.id}`) return;
+		this.settings.log(`pi moved to ${model.provider}/${model.id} during a turn on ${this.turnModel}; stopping it`);
+		turn.abort();
 	}
 
 	/** The native action a pi `agy_action` call mirrors, if this conversation's turn has it. */
@@ -359,7 +431,12 @@ export class Conversation {
 			conversationId: live.conversationId,
 			relayMs: this.settings.relayMs,
 			log: this.settings.log,
-			prompt: (blocks) => live.acp.request("session/prompt", { sessionId: live.conversationId, prompt: blocks }),
+			// The answer counts only after the notifications that came before it.
+			prompt: (blocks) =>
+				live.acp.request("session/prompt", { sessionId: live.conversationId, prompt: blocks }).then(
+					(answer) => this.inOrder(() => answer),
+					(error) => this.inOrder(() => Promise.reject(error)),
+				),
 			cancel: () => live.acp.notify("session/cancel", { sessionId: live.conversationId }),
 			tip: (token) => this.writeTip(live.conversationId, { token, instructions: live.instructionsKey }),
 			stopProcess: () => {
@@ -436,14 +513,16 @@ export class Conversation {
 		this.server.tools = tools;
 		const address = await this.server.start();
 		const [program, ...programArgs] = command;
-		const acp = new AcpConnection(program, [...programArgs, "acp", "--gemini-dir", this.settings.geminiDir], cwd, agyEnv(), (method, params) => this.answerRequest(method, params));
-		acp.onNotification = (method, params) => this.onNotification(acp, method, params);
+		const acp = new AcpConnection(program, [...programArgs, "acp", "--gemini-dir", this.settings.geminiDir], cwd, agyEnv(), (method, params) =>
+			this.inOrder(() => this.answerRequest(method, params)),
+		);
+		acp.onNotification = (method, params) => void this.inOrder(() => this.onNotification(acp, method, params));
 		acp.onExit = () => {
 			this.settings.log(`program exited: ${acp.stoppedText()}`);
 			const current = this.live;
 			if (current?.acp === acp) this.live = undefined;
 			const turn = this.turn;
-			if (turn && !turn.over && current?.acp === acp) turn.lost(acp.stoppedText());
+			if (turn && current?.acp === acp) void this.inOrder(() => turn.lost(acp.stoppedText()));
 		};
 		try {
 			const init = await acp.request(
@@ -564,7 +643,7 @@ export class Conversation {
 		return reject ? { outcome: { outcome: "selected", optionId: reject.optionId } } : cancelled;
 	}
 
-	private onNotification(acp: AcpConnection, method: string, params: any): void {
+	private async onNotification(acp: AcpConnection, method: string, params: any): Promise<void> {
 		const live = this.live;
 		if (method !== "session/update" || live?.acp !== acp || params?.sessionId !== live.conversationId) return;
 		const update = params.update ?? {};
@@ -582,11 +661,15 @@ export class Conversation {
 			return;
 		}
 		if (turn.over) return;
+		// pi's stream observers see the raw event before pi sees its result.
 		const call = this.call;
 		if (call?.options?.onProviderStreamEvent) {
 			try {
-				void Promise.resolve(call.options.onProviderStreamEvent(params, call.model)).catch(() => {});
-			} catch {}
+				await call.options.onProviderStreamEvent(params, call.model);
+			} catch (error) {
+				this.settings.log(`a stream observer failed: ${String(error)}`);
+			}
+			if (turn.over || this.live !== live) return;
 		}
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":

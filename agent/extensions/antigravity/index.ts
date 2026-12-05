@@ -17,7 +17,7 @@ import { execFile } from "node:child_process";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
-import { getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { agyEnv, Conversation, findAgy, type BridgeSettings, type SessionEnv } from "./conversation.ts";
@@ -50,9 +50,8 @@ const settings: BridgeSettings = {
 };
 
 const conversations = new Map<string, Conversation>();
-/** When pi's agent loop last prepared an Antigravity call, per session. */
+/** The last message of the Antigravity call that pi's agent loop prepared, per session. */
 const armed = new Map<string, number>();
-const ARM_MS = 60_000;
 const sessions = new Map<string, SessionEnv>();
 
 function failed(model: Model<any>, reason: "error" | "aborted", text: string): AssistantMessage {
@@ -72,10 +71,11 @@ function failed(model: Model<any>, reason: "error" | "aborted", text: string): A
 function streamAntigravity(model: Model<any>, context: any, options?: SimpleStreamOptions): AssistantMessageEventStream {
 	const stream = createAssistantMessageEventStream();
 	const sessionId = options?.sessionId;
-	// Only a call that pi's agent loop just prepared for this session, used once.
-	const armedAt = sessionId ? armed.get(sessionId) : undefined;
-	if (sessionId) armed.delete(sessionId);
-	const fromLoop = armedAt !== undefined && Date.now() - armedAt < ARM_MS;
+	// Only the request that pi's agent loop prepared, used once. Another request with the
+	// same session id ends with another message, and does not use up the arm.
+	const last = (context.messages as any[]).filter((message) => message.role !== "system").at(-1);
+	const fromLoop = sessionId !== undefined && last !== undefined && armed.get(sessionId) === last.timestamp;
+	if (fromLoop) armed.delete(sessionId);
 	if (!sessionId || !fromLoop || options?.cacheRetention === "none" || options?.disableContinuation === true) {
 		log(`refused a one-off request (session=${sessionId ?? "none"}, from agent loop=${fromLoop}, cacheRetention=${options?.cacheRetention ?? "default"})`);
 		stream.push({ type: "error", reason: "error", error: failed(model, "error", ONE_OFF_REFUSAL) });
@@ -158,8 +158,6 @@ export default function (pi: ExtensionAPI) {
 	} as any);
 
 	// The provider needs each session's directory; pi gives it to hooks only.
-	// pi fires `context` right before each agent-loop model call, and never for one-off
-	// calls (titles, summaries, compaction). It arms one Antigravity call for the session.
 	pi.on("context", (_event, ctx) => {
 		const id = ctx.sessionManager.getSessionId();
 		sessions.set(id, {
@@ -167,8 +165,20 @@ export default function (pi: ExtensionAPI) {
 			mirror: pi.getActiveTools().includes(ACTION_TOOL),
 			notify: ctx.hasUI ? (text, kind) => ctx.ui.notify(text, kind) : undefined,
 		});
-		if (ctx.model?.provider === PROVIDER) armed.set(id, Date.now());
+	});
+
+	// pi fires `context_with_system` right before each agent-loop model call, and never for
+	// one-off calls (titles, summaries, compaction). It arms one Antigravity call for this
+	// exact request: the call must end with the message that pi prepared.
+	pi.on("context_with_system", (event, ctx) => {
+		const id = ctx.sessionManager.getSessionId();
+		const last = convertToLlm(event.messages).filter((message) => message.role !== "system").at(-1);
+		if (ctx.model?.provider === PROVIDER && last) armed.set(id, last.timestamp);
 		else armed.delete(id);
+	});
+
+	pi.on("model_select", (event, ctx) => {
+		conversations.get(ctx.sessionManager.getSessionId())?.modelChanged(event.model);
 	});
 
 	pi.on("session_shutdown", (_event, ctx) => {
