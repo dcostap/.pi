@@ -28,7 +28,7 @@ import { MODELS } from "./models.ts";
 const ROOT = join(getAgentDir(), "antigravity");
 const LOG = process.env.AGY_BRIDGE_LOG ?? (process.env.AGY_BRIDGE_DEBUG ? join(ROOT, "bridge.log") : undefined);
 const ONE_OFF_REFUSAL =
-	"Antigravity models run only as the session's agent. Use another model for summaries, compaction and other one-off requests (for example with /compaction-model).";
+	"Antigravity models run only as the session's agent, so pi cannot use them to summarize or compact. Nothing was changed. Switch to a model from another provider, then compact again.";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
 

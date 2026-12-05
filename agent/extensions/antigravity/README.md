@@ -49,7 +49,7 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 - **Two pi processes on one session:** the claim makes the second process start fresh. The check and the claim are not one atomic step, so there is a very short race window. pi's own session file has the same single-writer limit.
 - **Switch away from Antigravity:** the transcript holds real tool calls and results, so another model continues normally.
 - **Switch back:** the messages that `agy` did not see go to it once, as a handoff block before your new message.
-- **Compaction:** set `/compaction-model` to a model from another provider once. If the compaction keeps the last Antigravity answer, the native conversation goes on. If it removed every Antigravity answer, the next turn starts a new conversation from the compacted context.
+- **Compaction:** compaction with an Antigravity model fails at once with a clear error and changes nothing. Switch to a model from another provider to compact, or set `/compaction-model` once. If the compaction keeps the last Antigravity answer, the native conversation goes on. If it removed every Antigravity answer, the next turn starts a new conversation from the compacted context.
 - **Disconnect after `agy` accepted a prompt:** the turn ends with an error that says the result is uncertain. Nothing is sent again.
 
 ## Files

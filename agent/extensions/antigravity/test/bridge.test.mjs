@@ -291,6 +291,9 @@ const tests = {
 			assert.equal(result.success, false, JSON.stringify(result));
 			assert.match(result.error, /only as the session's agent/);
 			assert.equal(prompts(w).length, 3);
+			const entries = (await pi.command({ type: "get_entries" })).data.entries;
+			assert.ok(!entries.some((entry) => entry.type === "compaction"), "the session changed");
+			console.log(`  (pi said: ${result.error})`);
 		});
 	},
 
