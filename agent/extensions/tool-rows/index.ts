@@ -1,7 +1,8 @@
 import { isAbsolute, relative } from "node:path";
 import { AssistantMessageComponent, ToolExecutionComponent, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
-import { Container, truncateToWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
+import { Container, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createSpinnerTicker, spinnerFrame } from "../_shared/spinner.ts";
+import { formatDuration, type ProcessView } from "../background-processes/formatting.ts";
 import { commandLines, programSpans } from "./shell.ts";
 
 // Pi has no transcript grouping API. This extension replaces the render of Pi's chat container. In fullscreen
@@ -82,6 +83,7 @@ function summary(state: Call): string {
 /** One line for each part of a shell command, with its program names. The cache holds one result per call, because spinner frames redraw rows. */
 type CommandLine = { text: string; programs: [number, number][] };
 const MAX_COMMAND_LINES = 6;
+const MAX_WAIT_LINES = 6;
 const commands = new WeakMap<Component, { command: string; lines: CommandLine[] }>();
 function bashLines(component: Component): CommandLine[] {
 	const state = call(component);
@@ -198,12 +200,59 @@ function changedFiles(components: Component[]): FileChange[] {
 	return [...files.values()];
 }
 
+type WaitProcess = Pick<ProcessView, "id" | "title" | "status" | "exitCode" | "elapsedMs">;
+type WaitDetails = { processes?: WaitProcess[]; timedOut?: boolean; timeoutSeconds?: number; interruptedBySteer?: boolean };
+
+function waitSummary(state: Call, theme: Theme, width: number) {
+	const details = state.result?.details as WaitDetails | undefined;
+	const processes = Array.isArray(details?.processes) && !state.result?.isError
+		? details.processes.filter((process) => typeof process?.id === "string") : [];
+	const failed = processes.some((process) => process.status === "failed");
+	const unfinished = processes.some((process) => process.status === "running" || process.status === "killed");
+	const icon = failed ? theme.fg("error", "✗") : unfinished ? theme.fg("warning", "!")
+		: processes.length && processes.every((process) => process.status === "done") ? theme.fg("success", "✓") : theme.fg("muted", "·");
+	if (!processes.length) {
+		const ids = (state.args as { ids?: unknown } | undefined)?.ids;
+		const target = Array.isArray(ids) ? ids.filter((id) => typeof id === "string").map(oneLine).join(", ") : "";
+		return { icon, texts: [theme.fg("muted", target)] };
+	}
+	const visible = processes.length > MAX_WAIT_LINES ? processes.slice(0, MAX_WAIT_LINES - 1) : processes;
+	const duration = (ms: number) => formatDuration(ms).replace(/ 0s$/, "");
+	const texts = visible.map((process) => {
+		const elapsed = Number.isFinite(process.elapsedMs) ? duration(process.elapsedMs) : "";
+		const color = process.status === "done" ? "success" : process.status === "failed" ? "error" : "warning";
+		let outcome: string;
+		switch (process.status) {
+			case "done": outcome = `passed${elapsed ? ` in ${elapsed}` : ""}`; break;
+			case "failed": outcome = `failed${typeof process.exitCode === "number" ? ` (exit ${process.exitCode})` : ""}${elapsed ? ` in ${elapsed}` : ""}`; break;
+			case "killed": outcome = `stopped${elapsed ? ` after ${elapsed}` : ""}`; break;
+			case "running":
+				if (details?.interruptedBySteer) outcome = "still running (wait interrupted)";
+				else if (details?.timedOut) outcome = `still running${typeof details.timeoutSeconds === "number" ? ` after ${duration(details.timeoutSeconds * 1000)}` : ""}`;
+				else outcome = `running${elapsed ? ` · ${elapsed}` : ""}`;
+				break;
+			default: outcome = "outcome unavailable";
+		}
+		const suffix = theme.fg("muted", " — ") + theme.fg(color, outcome);
+		const title = oneLine(typeof process.title === "string" ? process.title : "") || oneLine(process.id);
+		const titleWidth = width - visibleWidth(suffix);
+		return titleWidth > 1 ? theme.fg("toolOutput", truncateToWidth(title, titleWidth)) + suffix : theme.fg(color, outcome);
+	});
+	if (visible.length < processes.length) texts.push(theme.fg("muted", `⋯ +${processes.length - visible.length} more`));
+	return { icon, texts };
+}
+
 class Header implements Component {
 	constructor(private tui: Tui, private theme: Theme, private row: Row) {}
 
 	render(width: number): string[] {
 		const { theme, row } = this;
 		const calls = row.calls.map(call);
+		const name = calls[0]!.toolName;
+		const pad = " ".repeat(calls[0]!.outputPad ?? 1);
+		// Later lines start under the first line's summary.
+		const indent = " ".repeat(pad.length + name.length + 3);
+		const wait = name === "bash_bg_wait" ? waitSummary(calls[0]!, theme, width - indent.length) : undefined;
 		let icon: string;
 		if (calls.some((state) => state.executionStarted && (!state.result || state.isPartial))) {
 			spinning = true;
@@ -211,9 +260,8 @@ class Header implements Component {
 		} else if (calls.some((state) => !state.result)) {
 			icon = theme.fg("muted", "·");
 		} else {
-			icon = calls.some((state) => state.result!.isError) ? theme.fg("error", "✗") : theme.fg("success", "✓");
+			icon = calls.some((state) => state.result!.isError) ? theme.fg("error", "✗") : wait?.icon ?? theme.fg("success", "✓");
 		}
-		const name = calls[0]!.toolName;
 		const muted = (text: string) => text && theme.fg("muted", text);
 		let texts: string[];
 		if (name === "bash") {
@@ -226,6 +274,8 @@ class Header implements Component {
 				}
 				return styled + muted(text.slice(from));
 			});
+		} else if (wait) {
+			texts = wait.texts;
 		} else if (name === "write") {
 			texts = [muted(row.calls.map(writeSummary).filter(Boolean).join(", "))];
 		} else if (name === "edit" || name === "apply_patch") {
@@ -235,9 +285,6 @@ class Header implements Component {
 		} else {
 			texts = [muted(calls.map(summary).filter(Boolean).join(", "))];
 		}
-		const pad = " ".repeat(calls[0]!.outputPad ?? 1);
-		// Later command lines start under the first one.
-		const indent = " ".repeat(pad.length + name.length + 3);
 		const lines = (texts.length ? texts : [""]).map((text, index) => {
 			let label = text;
 			if (index === 0) label = theme.fg("toolTitle", theme.bold(name)) + (text ? ` ${label}` : "");
@@ -380,9 +427,9 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 	let row: Row | undefined;
 	for (const child of chat.children) {
 		if (child instanceof ToolExecutionComponent && !call(child).hideComponent) {
-			// Each shell command shows its own lines and status, so bash calls do not group.
+			// Keep each shell command and wait result separate.
 			const name = call(child).toolName;
-			if (row && name !== "bash" && call(row.calls[0]!).toolName === name) {
+			if (row && name !== "bash" && name !== "bash_bg_wait" && call(row.calls[0]!).toolName === name) {
 				row.calls.push(child);
 				continue;
 			}

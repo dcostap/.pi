@@ -48,7 +48,7 @@ function assistant(chat: Container, content: unknown[], streaming = false) {
 	chat.addChild(component);
 	return component;
 }
-function tool(chat: Container, tui: unknown, name: string, args: object, result?: { isError: boolean }) {
+function tool(chat: Container, tui: unknown, name: string, args: object, result?: { isError: boolean; details?: unknown }) {
 	const component = new ToolExecutionComponent(name, `${name}-${chat.children.length}`, args, {}, undefined, tui as never, "C:/repo");
 	if (result) component.updateResult({ content: [{ type: "text", text: `output of ${name}` }], ...result } as never);
 	chat.addChild(component);
@@ -109,6 +109,60 @@ test("bash rows show one line for each command part and do not group", () => {
 	// Each line of the row opens it.
 	click(chat, 2);
 	expect(lines(chat).join("\n")).toContain("output of bash");
+});
+
+test("background wait rows show the saved job title and outcome, not the wait arguments", () => {
+	const { chat, tui } = setup();
+	const args = { ids: ["bg-4"], timeout_seconds: 480 };
+	tool(chat, tui, "bash_bg_wait", args, {
+		...ok, details: { processes: [{ id: "bg-4", title: "Darner release build", status: "done", elapsedMs: 134_000 }] },
+	});
+	tool(chat, tui, "bash_bg_wait", args, {
+		...ok, details: { processes: [{ id: "bg-4", title: "Release tests", status: "failed", exitCode: 2, elapsedMs: 3000 }] },
+	});
+	expect(lines(chat)).toEqual([
+		"",
+		" ✓ bash_bg_wait Darner release build — passed in 2m 14s",
+		" ✗ bash_bg_wait Release tests — failed (exit 2) in 3s",
+	]);
+	const narrow = chat.render(36).map((line) => stripTerminalSequences(line).trimEnd());
+	expect(narrow[1]).toEndWith("passed in 2m 14s");
+});
+
+test("background wait rows show live progress and do not mark a timeout as success", () => {
+	const { chat, tui } = setup();
+	const wait = tool(chat, tui, "bash_bg_wait", { ids: ["bg-4"], timeout_seconds: 480 });
+	expect(lines(chat)[1]).toBe(" · bash_bg_wait bg-4");
+	wait.markExecutionStarted();
+	const processes = [{ id: "bg-4", title: "Build", status: "running", elapsedMs: 500_000 }];
+	wait.updateResult({ content: [], ...ok, details: { processes } }, true);
+	const active = lines(chat)[1]!;
+	expect(SPINNER_FRAMES).toContain(active.slice(1, 2));
+	expect(active.slice(2)).toBe(" bash_bg_wait Build — running · 8m 20s");
+	wait.updateResult({ content: [], ...ok, details: { processes, timedOut: true, timeoutSeconds: 480 } });
+	expect(lines(chat)[1]).toBe(" ! bash_bg_wait Build — still running after 8m");
+});
+
+test("background wait rows distinguish a stopped job from an interrupted wait", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "bash_bg_wait", { ids: ["bg-1", "bg-2"] }, {
+		...ok, details: { interruptedBySteer: true, processes: [
+			{ id: "bg-1", title: "Build", status: "running", elapsedMs: 2000 },
+			{ id: "bg-2", title: "Tests", status: "killed", elapsedMs: 1000 },
+		] },
+	});
+	expect(lines(chat)).toEqual([
+		"",
+		" ! bash_bg_wait Build — still running (wait interrupted)",
+		"                Tests — stopped after 1s",
+	]);
+});
+
+test("background waits without job details do not imply success", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "bash_bg_wait", { ids: ["bg-1"] }, ok);
+	tool(chat, tui, "bash_bg_wait", { ids: ["bg-2"] }, { isError: true });
+	expect(lines(chat)).toEqual(["", " · bash_bg_wait bg-1", " ✗ bash_bg_wait bg-2"]);
 });
 
 test("edit rows show each file once with its added and removed lines", () => {
