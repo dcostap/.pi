@@ -44,10 +44,12 @@ type Item =
 	| { type: "fail"; reason: "error" | "aborted"; message: string };
 
 type PendingCall = { resolve: (result: McpResult) => void; relayed: boolean; timer: NodeJS.Timeout };
+type PromptOutcome = { answer?: any; error?: unknown; settled: boolean; notAccepted?: true };
 
 /** `agy`'s own timer tool. It runs in the background until the timer fires. */
 const TIMER_TOOL = "schedule";
 const WAKE_TEXT = "Antigravity continued on its own.";
+const PERMISSION_WAIT = /^Can't add this prompt to session .+: the running prompt is waiting for a permission or question answer(?:;|$)/;
 
 const QUOTA_WORDS = /RESOURCE_EXHAUSTED|\b429\b/i;
 const QUOTA =
@@ -57,6 +59,8 @@ export interface TurnHost {
 	readonly conversationId: string;
 	readonly relayMs: number;
 	prompt(blocks: Record<string, unknown>[]): Promise<any>;
+	/** Waits for permission replies and checks that the same program and model can take a steer. */
+	waitForSteerRetry(): Promise<boolean>;
 	/** How long `agy` stays quiet after a model step before a turn that waits on a timer parks. */
 	readonly quietMs: number;
 	/** Asks pi for a new turn: `agy` works again on a parked turn. */
@@ -83,8 +87,10 @@ export class Turn {
 	private open: { kind: "text" | "thinking"; index: number } | undefined;
 	private readonly signals: { signal: AbortSignal; listener: () => void }[] = [];
 	private outstanding = 0;
-	/** Each prompt's outcome, in the order they were sent. The newest one decides the turn. */
-	private readonly outcomes: { answer?: any; error?: unknown; settled: boolean }[] = [];
+	/** Outstanding sends that wait for a retry, not an ACP answer. */
+	private retrying = 0;
+	/** Prompt outcomes in send order. A steer that did not enter the turn does not decide it. */
+	private readonly outcomes: PromptOutcome[] = [];
 	private lastAnswer: any;
 	private said = "";
 	private ending = false;
@@ -142,7 +148,7 @@ export class Turn {
 
 	/** `agy` still works on a prompt of this turn. Permissions and tool calls count only then. */
 	get nativeActive(): boolean {
-		return this.outstanding > 0;
+		return this.outstanding > this.retrying;
 	}
 
 	/** pi's message ended, but `agy` keeps the prompt open for a timer. */
@@ -226,7 +232,7 @@ export class Turn {
 	private maybePark(): void {
 		this.quiet = undefined;
 		if (this.closed || this.parkedNow || !this.stepEnded || !this.stream || !this.started || this.queue.length > 0) return;
-		if (this.outstanding === 0 || this.timers.size === 0 || this.pending.size > 0) return;
+		if (this.outstanding === 0 || this.retrying > 0 || this.timers.size === 0 || this.pending.size > 0) return;
 		for (const action of this.actions.values()) if (!action.done) return;
 		// Updates that wait behind a slow stream observer are not quiet.
 		if (!this.host.settled()) return this.armQuiet();
@@ -255,6 +261,7 @@ export class Turn {
 	/** Sends a prompt into the turn: the first one, or a steer while it runs. */
 	send(blocks: Record<string, unknown>[]): void {
 		if (this.closed) return;
+		const steer = this.nativeActive;
 		// A steer that arrives after `agy` answered starts its next step: the turn goes on.
 		const end = this.queue.findIndex((item) => item.type === "end");
 		if (end >= 0) this.queue.splice(end, 1);
@@ -262,20 +269,39 @@ export class Turn {
 		// The model has a new step to do: the step that ended before this prompt does not count.
 		this.stepEnded = false;
 		this.outstanding++;
-		const outcome: { answer?: any; error?: unknown; settled: boolean } = { settled: false };
+		const outcome: PromptOutcome = { settled: false };
 		this.outcomes.push(outcome);
-		this.host.prompt(blocks).then(
-			(answer) => {
-				outcome.answer = answer;
-				outcome.settled = true;
-				this.promptSettled();
-			},
-			(error) => {
-				outcome.error = error ?? new Error("unknown error");
-				outcome.settled = true;
-				this.promptSettled();
-			},
-		);
+		void this.sendPrompt(blocks, outcome, steer);
+	}
+
+	private async sendPrompt(blocks: Record<string, unknown>[], outcome: PromptOutcome, steer: boolean): Promise<void> {
+		let retried = false;
+		for (;;) {
+			try {
+				outcome.answer = await this.host.prompt(blocks);
+				break;
+			} catch (error) {
+				if (!steer || !(error instanceof AcpError) || !PERMISSION_WAIT.test(error.message)) {
+					outcome.error = error ?? new Error("unknown error");
+					break;
+				}
+			}
+			// `agy` did not take this steer. Never retry after a cancel, an end, or a newer prompt.
+			this.retrying++;
+			const retry = !retried && !this.closed && this.nativeActive && await this.host.waitForSteerRetry()
+				&& !this.closed && !this.noTip && this.nativeActive && this.outcomes.at(-1) === outcome;
+			this.retrying--;
+			if (!retry) {
+				outcome.notAccepted = true;
+				if (!this.closed) this.host.notify("Antigravity did not accept your message while it waited for a permission or question answer. Send your message again.");
+				this.armQuiet();
+				break;
+			}
+			retried = true;
+			this.stepEnded = false;
+		}
+		outcome.settled = true;
+		this.promptSettled();
 	}
 
 	private promptSettled(): void {
@@ -290,17 +316,16 @@ export class Turn {
 			if (tip !== undefined && !this.noTip && this.outcomes.every((outcome) => outcome.error === undefined)) this.host.tip(tip);
 			return this.maybeFinished();
 		}
+		const newest = this.outcomes.findLast((outcome) => !outcome.notAccepted);
 		// Parked, and `agy` ended without new work.
 		if (this.parkedNow && !this.wakingNow) {
-			const newest = this.outcomes[this.outcomes.length - 1];
 			const normal = newest?.error === undefined && newest?.answer?.stopReason === "end_turn";
 			return this.closeParked(normal ? undefined : "Antigravity ended a turn that waited on a timer. The timer will not fire.");
 		}
 		if (this.ending) return;
 		this.ending = true;
-		// A steer ends the earlier prompt at once, without usage. The newest prompt decides:
+		// An accepted steer ends the earlier prompt at once, without usage. The newest prompt decides:
 		// its answer carries the usage, and its failure is the turn's failure.
-		const newest = this.outcomes[this.outcomes.length - 1];
 		if (newest && newest.error === undefined) {
 			this.lastAnswer = newest.answer;
 			this.push({ type: "end" });

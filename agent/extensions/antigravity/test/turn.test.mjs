@@ -1,6 +1,7 @@
 // Unit tests for Turn, with a scripted host and a recording stream. Run: node test/turn.test.mjs
 
 import assert from "node:assert/strict";
+import { AcpError } from "../acp.ts";
 import { Turn } from "../turn.ts";
 
 const MODEL = { id: "gemini-4-hydrogen", api: "antigravity", provider: "antigravity" };
@@ -27,6 +28,7 @@ function host(overrides = {}) {
 		prompt(blocks) {
 			return new Promise((resolve, reject) => prompts.push({ blocks, resolve, reject }));
 		},
+		waitForSteerRetry: async () => true,
 		cancel() {
 			value.cancelled++;
 		},
@@ -287,6 +289,44 @@ const tests = {
 		assert.equal(h.notices.length, 1);
 		assert.match(h.notices[0], /will not fire/);
 		assert.deepEqual(h.tips, [], "a lost program cannot confirm a resumable tip");
+	},
+
+	async "a permission-blocked steer is not retried after the original prompt ends or is cancelled"() {
+		for (const abort of [false, true]) {
+			const retryReady = Promise.withResolvers();
+			const waiting = Promise.withResolvers();
+			const h = host({
+				waitForSteerRetry: () => {
+					waiting.resolve();
+					return retryReady.promise;
+				},
+			});
+			const turn = new Turn(h, MODEL), first = stream();
+			turn.attach(first, MODEL);
+			turn.send([]);
+			turn.send([{ type: "text", text: "steer" }]);
+			h.prompts[1].reject(new AcpError(-32603, "Can't add this prompt to session conv1: the running prompt is waiting for a permission or question answer"));
+			await waiting.promise;
+			if (abort) turn.abort();
+			else {
+				h.prompts[0].resolve({ stopReason: "end_turn", usage: { outputTokens: 1 } });
+				await Promise.resolve();
+				assert.equal(turn.nativeActive, false, "a pending retry is not a running prompt");
+			}
+			retryReady.resolve(true);
+			if (abort) {
+				await Promise.resolve();
+				assert.equal(h.prompts.length, 2, "retried before agy confirmed the cancel");
+				assert.equal(h.tips.length, 0);
+				h.prompts[0].resolve({ stopReason: "cancelled" });
+			}
+			await turn.finished;
+			assert.equal(h.prompts.length, 2);
+			assert.equal(h.cancelled, abort ? 1 : 0);
+			assert.equal(first.final().reason, abort ? "aborted" : "stop");
+			assert.equal(h.tips.length, 1);
+			assert.equal(turn.resultKnown, true);
+		}
 	},
 
 	async "a timer failure reports its diagnostic without starting a new turn"() {

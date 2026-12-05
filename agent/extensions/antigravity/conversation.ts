@@ -15,6 +15,7 @@ import { mirrorSettings, SettingsError } from "./settings.ts";
 import { Turn, type TurnHost } from "./turn.ts";
 
 const OPEN_WAIT_MS = 120_000;
+const STEER_RETRY_MS = 100;
 // pi retries some failed turns on its own. A retry of a turn that reached `agy` would run
 // it twice, so the bridge refuses it. This text matches none of pi's retry patterns.
 const NO_RESEND =
@@ -526,6 +527,11 @@ export class Conversation {
 					(answer) => this.inOrder(() => answer),
 					(error) => this.inOrder(() => Promise.reject(error)),
 				),
+			waitForSteerRetry: async () => {
+				// `agy` can still be processing a reply that the bridge already wrote.
+				await new Promise<void>((resolve) => setTimeout(resolve, STEER_RETRY_MS));
+				return this.inOrder(() => this.live === live && live.acp.alive && live.reported === live.model);
+			},
 			cancel: () => live.acp.notify("session/cancel", { sessionId: live.conversationId }),
 			tip: (token) => this.writeTip(live.conversationId, { token, instructions: live.instructionsKey }),
 			stopProcess: () => {

@@ -6,6 +6,7 @@
 // The first rule whose regex matches the prompt text runs. Steps:
 //   { "text": "…" } { "thought": "…" } { "context": 1234 } { "waitMs": 100 }
 //   { "native": { "name", "kind", "title", "input", "output", "status", "delayMs", "noFinish" } }
+//       `permissionSteerRejections`: hold a second permission open until this many steers fail
 //   { "mcp": { "tool": "name", "args": {}, "awaitOnRelay": true, "parallel": 2 } }
 //   { "exit": 3 }               the program dies mid-turn
 //   { "waitForCancel": true }    the turn ends only on session/cancel
@@ -119,12 +120,21 @@ async function runStep(sessionId, step, turn) {
 		const options = native.options ?? [{ optionId: "allow", name: "Allow", kind: "allow_once" }, { optionId: "always", name: "Always allow", kind: "allow_always" }, { optionId: "deny", name: "Deny", kind: "reject_once" }];
 		const permission = await request("session/request_permission", { sessionId, toolCall: { ...base, status: "pending" }, options });
 		record({ event: "permission", toolCallId, outcome: permission?.outcome });
+		let sibling;
+		if (native.permissionSteerRejections) {
+			const siblingId = `${toolCallId}_sibling`;
+			turn.permissionSteerRejections = native.permissionSteerRejections;
+			const applied = new Promise((resolve) => (turn.onPermissionSteer = resolve));
+			const reply = request("session/request_permission", { sessionId, toolCall: { ...base, toolCallId: siblingId, status: "pending" }, options });
+			sibling = Promise.all([applied, reply]).then(([, result]) => record({ event: "permission", toolCallId: siblingId, outcome: result?.outcome }));
+		}
 		notify(sessionId, { sessionUpdate: "tool_call_update", ...base, status: "in_progress" });
 		if (native.delayMs) await sleep(native.delayMs);
 		if (!native.noFinish) {
 			const content = native.diff ? [{ type: "diff", ...native.diff }] : [{ type: "content", content: { type: "text", text: native.output ?? "native output" } }];
 			notify(sessionId, { sessionUpdate: "tool_call_update", ...base, status: native.status ?? "completed", content, rawOutput: native.output ?? "native output" });
 		}
+		if (sibling) await sibling;
 	} else if (step.mcp) {
 		const call = async () => {
 			notify(sessionId, { sessionUpdate: "tool_call", toolCallId: `call_${randomUUID()}`, name: `mcp_pi_${step.mcp.tool}`, status: "pending", kind: "other", title: `Run mcp_pi_${step.mcp.tool}` });
@@ -156,6 +166,11 @@ async function runPrompt(id, params) {
 	if (running && running.sessionId === sessionId) {
 		// A second prompt while one runs is a steer: the earlier prompt ends now, without usage.
 		record({ event: "steer", text });
+		if (running.permissionSteerRejections > 0) {
+			send({ id, error: { code: -32603, message: `Can't add this prompt to session ${sessionId}: the running prompt is waiting for a permission or question answer; answer it or send session/cancel, then send this prompt again` } });
+			if (--running.permissionSteerRejections === 0) running.onPermissionSteer();
+			return;
+		}
 		if (running.rejectNextSteer) {
 			running.rejectNextSteer = false;
 			send({ id, error: { code: -32603, message: "steer refused" } });

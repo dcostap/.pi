@@ -120,6 +120,44 @@ const tests = {
 		});
 	},
 
+	async "a steer refused during a second permission is retried once"() {
+		const w = world("steer-permission", [{ match: "^go$", steps: [{ native: { permissionSteerRejections: 1 } }, { waitForSteer: true }, { echoSteer: true }] }]);
+		await withPi(w, {}, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "go" });
+			assert.equal((await pi.command({ type: "steer", message: "EXTRA" })).success, true);
+			await pi.waitEvent((event) => event.type === "agent_settled", { from });
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "stop", last.errorMessage);
+			assert.equal(textOf(last.content), "steer received: EXTRA");
+			assert.deepEqual(prompts(w).map(lastBlock), ["go", "EXTRA", "EXTRA"]);
+			const order = readJsonl(w.agyLog).filter((entry) => ["permission", "steer"].includes(entry.event));
+			assert.deepEqual(order.map((entry) => entry.event), ["permission", "steer", "permission", "steer"]);
+			assert.ok(order.filter((entry) => entry.event === "permission").every((entry) => entry.outcome.optionId === "allow"));
+		});
+	},
+
+	async "a steer still refused after retry does not replace the original answer or tip"() {
+		const w = world("steer-permission-refused", [{ match: "^go$", steps: [{ native: { permissionSteerRejections: 2 } }, { text: "original answer" }] }, answer("next")]);
+		let session;
+		await withPi(w, {}, async (pi) => {
+			const from = pi.events.length;
+			await pi.command({ type: "prompt", message: "go" });
+			assert.equal((await pi.command({ type: "steer", message: "EXTRA" })).success, true);
+			await pi.waitEvent((event) => event.type === "agent_settled", { from });
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "stop", last.errorMessage);
+			assert.equal(textOf(last.content), "original answer");
+			assert.equal(last.usage.cacheRead, 800);
+			assert.deepEqual(prompts(w).map(lastBlock), ["go", "EXTRA", "EXTRA"]);
+			assert.ok(pi.events.slice(from).some((event) => event.type === "extension_ui_request" && event.method === "notify" && /did not accept your message/.test(event.message)));
+			session = (await pi.state()).sessionFile;
+		});
+		await withPi(w, { session }, (pi) => pi.prompt("next"));
+		assert.equal(agyReceived(w, "session/resume").length, 1);
+		assert.deepEqual(promptTexts(prompts(w).at(-1)), ["next"]);
+	},
+
 	async "abort cancels the agy turn, and the next turn continues the conversation"() {
 		const w = world("abort", [{ match: "^hang$", steps: [{ text: "working" }, { waitForCancel: true }] }, answer("after")]);
 		await withPi(w, {}, async (pi) => {
