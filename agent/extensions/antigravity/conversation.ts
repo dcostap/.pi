@@ -34,7 +34,10 @@ export type BridgeSettings = {
 	log: (text: string) => void;
 };
 
-type Live = { acp: AcpConnection; conversationId: string; setupKey: string; model?: string; thinking?: string };
+type Live = { acp: AcpConnection; conversationId: string; setupKey: string; instructionsKey: string; model?: string; thinking?: string };
+
+/** A tip file: the token of the conversation's last pi message and the instructions it ran with. */
+type Tip = { token: string; instructions: string };
 
 export function findAgy(): string[] | undefined {
 	const override = process.env.AGY_BRIDGE_COMMAND;
@@ -133,15 +136,24 @@ export class Conversation {
 		const guide = composeGuide(systemMessage);
 		const tools = exportTools(getCurrentTools(context.messages));
 		const setupKey = hash(JSON.stringify([guide, tools, env.cwd]));
+		// `agy` keeps a conversation's earlier appended guide after a resume, so changed
+		// instructions or a changed folder need a new conversation. Tools are replaced on
+		// resume, so a tool change alone does not.
+		const instructionsKey = hash(JSON.stringify([guide, env.cwd]));
 		let link = findLink(messages, env.branch?.());
 		if (link.conversationId) {
 			// The branch continues the native conversation only from its newest message.
 			// A missing or unreadable tip counts as a mismatch.
-			if (this.readTip(link.conversationId) !== link.token) {
+			const tip = this.readTip(link.conversationId);
+			if (!tip || tip.token !== link.token) {
 				this.settings.log(`branch is not at the tip of ${link.conversationId}; starting a new conversation`);
 				env.notify?.("Antigravity: this branch differs from the native conversation. Started a new one with this branch's history.", "info");
 				link = { seenThrough: -1 };
-			} else if (!this.writeTip(link.conversationId, "")) {
+			} else if (tip.instructions !== instructionsKey) {
+				this.settings.log(`instructions or folder changed since ${link.conversationId}; starting a new conversation`);
+				env.notify?.("Antigravity: your instructions or folder changed. Started a new conversation with this branch's history.", "info");
+				link = { seenThrough: -1 };
+			} else if (!this.writeTip(link.conversationId, { token: "", instructions: instructionsKey })) {
 				// Claim it: the tip stays invalid until this turn ends, so a crash or a
 				// second pi process cannot resume a conversation that moved on. Without a
 				// claim, the old token stays valid: do not continue that conversation.
@@ -154,14 +166,14 @@ export class Conversation {
 		let known: boolean;
 		let thinking: string | undefined;
 		try {
-			const opened = await this.ensureLive(setupKey, guide, tools, env.cwd, link.conversationId);
+			const opened = await this.ensureLive(setupKey, instructionsKey, guide, tools, env.cwd, link.conversationId);
 			live = opened.live;
 			known = opened.resumed && link.conversationId === live.conversationId;
 			thinking = await this.configure(live, model, options);
 			if (options?.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
 		} catch (error) {
 			// Nothing reached `agy` yet: give the claim back.
-			if (link.conversationId && link.token) this.writeTip(link.conversationId, link.token);
+			if (link.conversationId && link.token) this.writeTip(link.conversationId, { token: link.token, instructions: instructionsKey });
 			throw error;
 		}
 		if (link.conversationId && !known) {
@@ -207,7 +219,7 @@ export class Conversation {
 			log: this.settings.log,
 			prompt: (blocks) => live.acp.request("session/prompt", { sessionId: live.conversationId, prompt: blocks }),
 			cancel: () => live.acp.notify("session/cancel", { sessionId: live.conversationId }),
-			tip: (token) => this.writeTip(live.conversationId, token),
+			tip: (token) => this.writeTip(live.conversationId, { token, instructions: live.instructionsKey }),
 			stopProcess: () => {
 				if (this.live === live) this.live = undefined;
 				live.acp.kill();
@@ -215,22 +227,19 @@ export class Conversation {
 		};
 	}
 
-	/**
-	 * A running program with the same setup, or a new one. A new program resumes the
-	 * linked conversation when it can. Answers whether the conversation is the linked one.
-	 */
-	private readTip(conversationId: string): string | undefined {
+	private readTip(conversationId: string): Tip | undefined {
 		try {
-			return readFileSync(join(this.settings.tipsDir, hash(conversationId)), "utf8").trim();
+			const tip = JSON.parse(readFileSync(join(this.settings.tipsDir, hash(conversationId)), "utf8"));
+			return typeof tip?.token === "string" && typeof tip?.instructions === "string" ? tip : undefined;
 		} catch {
 			return undefined;
 		}
 	}
 
-	private writeTip(conversationId: string, token: string): boolean {
+	private writeTip(conversationId: string, tip: Tip): boolean {
 		try {
 			mkdirSync(this.settings.tipsDir, { recursive: true });
-			writeFileSync(join(this.settings.tipsDir, hash(conversationId)), token);
+			writeFileSync(join(this.settings.tipsDir, hash(conversationId)), JSON.stringify(tip));
 			return true;
 		} catch (error) {
 			this.settings.log(`could not record the tip of ${conversationId}: ${String(error)}`);
@@ -238,7 +247,11 @@ export class Conversation {
 		}
 	}
 
-	private async ensureLive(setupKey: string, guide: string, tools: any[], cwd: string, wanted: string | undefined): Promise<{ live: Live; resumed: boolean }> {
+	/**
+	 * A running program with the same setup, or a new one. A new program resumes the
+	 * linked conversation when it can. Answers whether the conversation is the linked one.
+	 */
+	private async ensureLive(setupKey: string, instructionsKey: string, guide: string, tools: any[], cwd: string, wanted: string | undefined): Promise<{ live: Live; resumed: boolean }> {
 		const live = this.live;
 		// Without a link (a new branch point, or no Antigravity answer on this branch yet) a
 		// running conversation is not this branch's: start a new one.
@@ -296,7 +309,7 @@ export class Conversation {
 				if (!conversationId) throw new Error("Antigravity opened no conversation.");
 			}
 			this.settings.log(`${resumed ? "resumed" : "opened"} ${conversationId} (${tools.length} tools)`);
-			const next: Live = { acp, conversationId, setupKey };
+			const next: Live = { acp, conversationId, setupKey, instructionsKey };
 			this.live = next;
 			return { live: next, resumed };
 		} catch (error) {

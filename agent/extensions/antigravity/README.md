@@ -30,9 +30,12 @@ Limit: native `agy` actions (file edits, terminal commands, searches) run under 
 
 ## Sessions, branches and model switches
 
-Each pi session has its own native `agy` conversation. Each Antigravity message stores `agy:<conversation>:<token>` as its `responseId`. When a turn ends, the bridge writes the token of its last message as the conversation's tip. The tip files are in `~/.pi/agent/antigravity/tips/`.
+Each pi session has its own native `agy` conversation. Each Antigravity message stores `agy:<conversation>:<token>` as its `responseId`. When a turn ends, the bridge writes the token of its last message, and the identity of the instructions, as the conversation's tip. The tip files are in `~/.pi/agent/antigravity/tips/`.
 
-- **Resume:** a new turn continues the native conversation only when the branch's last Antigravity message is the tip. This works across pi restarts.
+The guide holds only sections that pi did not write itself. pi's own sections (`preamble`, `tools`, `rules`, `docs`, `cwd`) are left out by name. A test starts a bare pi and fails if pi writes a section that is not on that list. Instructions that pi adds without a section name have no known source, so the bridge does not send them.
+
+- **Resume:** a new turn continues the native conversation only when the branch's last Antigravity message is the tip and the instructions are the same. This works across pi restarts.
+- **Changed instructions or folder:** a live check showed that `agy` keeps a conversation's earlier appended guide after a resume, next to the new one. So when the guide or the working folder changes (an extension section goes away, for example), the bridge starts a new conversation with the branch's history. The tip file stores the identity of the instructions, so this also works after a pi restart. A change of tools alone resumes, because `agy` replaces the tool list on resume.
 - **Rewind, fork or reload onto an older branch:** the tip does not match. The bridge starts a new conversation and gives it the branch's history as a capped handoff block.
 - **Crash:** the bridge claims the tip (writes it empty) before it sends a turn. After a crash mid-turn, the next turn starts fresh.
 - **Two pi processes on one session:** the claim makes the second process start fresh. The check and the claim are not one atomic step, so there is a very short race window. pi's own session file has the same single-writer limit.

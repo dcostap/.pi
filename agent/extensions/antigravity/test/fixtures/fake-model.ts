@@ -80,6 +80,12 @@ export default function (pi: ExtensionAPI) {
 			delete sections.pet_rule;
 		}
 	});
+	pi.registerCommand("test-tool-off", {
+		description: "test only",
+		handler: async () => {
+			pi.setActiveTools(pi.getActiveTools().filter((name: string) => name !== "marker_tool"));
+		},
+	});
 	pi.registerCommand("test-marker-off", {
 		description: "test only",
 		handler: async () => {

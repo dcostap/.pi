@@ -403,23 +403,46 @@ ${guide.slice(0, 300)}`);
 		});
 	},
 
-	async "an extension section and tool that go away mid-session leave agy's guide and tools"() {
-		const w = world("marker", [answer("one"), answer("two")]);
+	async "a pi restart with changed instructions starts a new conversation"() {
+		const w = world("restartsetup", [answer("one"), answer("two")]);
+		const file = await withPi(w, { args: ["-nc", "-ns", "-np"], envMore: { FAKE_MARKER: "1" } }, async (pi) => {
+			await pi.prompt("one");
+			return (await pi.state()).sessionFile;
+		});
+		await withPi(w, { session: file, args: ["-nc", "-ns", "-np"] }, async (pi) => {
+			await pi.prompt("two");
+		});
+		assert.equal(agyReceived(w, "session/resume").length, 0);
+		assert.equal(agyReceived(w, "session/new").length, 2);
+		assert.match(promptTexts(prompts(w).at(-1))[0], /answer one/);
+	},
+
+	async "changed instructions start a new conversation; a removed tool alone resumes"() {
+		const w = world("marker", [answer("one"), answer("two"), answer("three")]);
 		await withPi(w, { args: ["-nc", "-ns", "-np"], envMore: { FAKE_MARKER: "1" } }, async (pi) => {
 			await pi.prompt("one");
 			const first = agyReceived(w, "session/new")[0].params._meta.antigravity.systemPrompt.append;
 			assert.match(first, /house word is BLUE/);
 			assert.match(first, /pet is a CAT/);
 			assert.ok(readJsonl(w.agyLog).find((entry) => entry.event === "tools").tools.includes("marker_tool"));
-			await pi.prompt("/test-marker-off");
+			// A tool change alone: agy replaces tools on resume, so the conversation goes on.
+			await pi.prompt("/test-tool-off");
 			await pi.prompt("two");
-			const resumed = agyReceived(w, "session/resume");
-			assert.equal(resumed.length, 1, "a setup change should resume the conversation in a new program");
-			const second = resumed[0].params._meta.antigravity.systemPrompt.append;
-			assert.match(second, /house word is GREEN/);
-			assert.doesNotMatch(second, /BLUE|CAT/);
+			assert.equal(agyReceived(w, "session/resume").length, 1);
 			assert.ok(!readJsonl(w.agyLog).filter((entry) => entry.event === "tools").at(-1).tools.includes("marker_tool"));
 			assert.deepEqual(promptTexts(prompts(w).at(-1)), ["two"]);
+			// Changed instructions: agy would keep the old guide, so a new conversation starts.
+			await pi.prompt("/test-marker-off");
+			await pi.prompt("three");
+			const opened = agyReceived(w, "session/new");
+			assert.equal(opened.length, 2);
+			const second = opened[1].params._meta.antigravity.systemPrompt.append;
+			assert.match(second, /house word is GREEN/);
+			assert.doesNotMatch(second, /BLUE|CAT/);
+			const three = prompts(w).at(-1);
+			assert.notEqual(three.params.sessionId, prompts(w)[0].params.sessionId);
+			assert.match(promptTexts(three)[0], /answer two/);
+			assert.equal(lastBlock(three), "three");
 		});
 	},
 
