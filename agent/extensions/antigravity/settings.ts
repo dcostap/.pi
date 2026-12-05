@@ -20,8 +20,14 @@ function readJson(path: string): any {
 
 /** Copies the mirrored settings into `<geminiDir>/config/config.json`. Answers what changed. */
 export function mirrorSettings(geminiDir: string, source = userConfigPath()): string[] {
-	if (!existsSync(source)) return [];
-	const from = readJson(source)?.userSettings ?? {};
+	// No config (never made, or deleted to reset the app) means agy's defaults: the
+	// copied keys go away. Any other read error is the caller's to report.
+	let from: any = {};
+	try {
+		from = readJson(source)?.userSettings ?? {};
+	} catch (error: any) {
+		if (error?.code !== "ENOENT") throw error;
+	}
 	const target = join(geminiDir, "config", "config.json");
 	const config = existsSync(target) ? readJson(target) : {};
 	const settings = (config.userSettings ??= {});

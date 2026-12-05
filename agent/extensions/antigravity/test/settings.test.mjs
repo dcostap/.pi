@@ -1,7 +1,7 @@
 // Unit tests for copying the person's agy settings. Run: node --experimental-transform-types test/settings.test.mjs
 
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { mirrorSettings } from "../settings.ts";
@@ -13,8 +13,9 @@ const target = join(gemini, "config", "config.json");
 const read = () => JSON.parse(readFileSync(target, "utf8"));
 
 const tests = {
-	"no user config leaves the bridge folder alone"() {
+	"no user config and no bridge config writes nothing"() {
 		assert.deepEqual(mirrorSettings(gemini, join(root, "missing.json")), []);
+		assert.equal(existsSync(target), false);
 	},
 	"the four settings are copied, with a byte order mark, and nothing else"() {
 		writeFileSync(source, `\uFEFF${JSON.stringify({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO", autoExecutionPolicy: "EAGER", nonWorkspaceFileAccessPolicy: "ALLOW", enableTerminalSandbox: false, fontSize: 16, globalPermissionGrants: { allow: ["x"] } }, plugins: { swarm: { enabled: true } } })}`);
@@ -30,6 +31,17 @@ const tests = {
 		const before = statSync(target).mtimeMs;
 		assert.deepEqual(mirrorSettings(gemini, source), []);
 		assert.equal(statSync(target).mtimeMs, before);
+	},
+	"a deleted user config returns the copied settings to agy's defaults"() {
+		assert.deepEqual(mirrorSettings(gemini, join(root, "missing.json")).length, 4);
+		assert.deepEqual(read(), { plugins: { other: { enabled: false } }, userSettings: {} });
+		// Copy again for the next test.
+		assert.equal(mirrorSettings(gemini, source).length, 4);
+	},
+	"an unreadable user config is reported, not taken as a reset"() {
+		writeFileSync(join(root, "broken.json"), "{ not json");
+		assert.throws(() => mirrorSettings(gemini, join(root, "broken.json")));
+		assert.equal(read().userSettings.permissionPreset, "AGENT_PERMISSION_PRESET_TURBO");
 	},
 	"a setting removed in the app returns to agy's default"() {
 		writeFileSync(source, JSON.stringify({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" } }));
