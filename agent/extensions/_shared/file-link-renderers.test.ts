@@ -2,11 +2,10 @@ import { afterEach, beforeEach, describe, expect, mock, test } from "bun:test";
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { hyperlink, resetCapabilitiesCache, setCapabilities } from "@earendil-works/pi-tui";
+import { initTheme } from "@earendil-works/pi-coding-agent";
 
 const schema = (..._args: unknown[]) => ({});
-mock.module("typebox", () => ({ Type: new Proxy({}, { get: () => schema }) }));
-mock.module("@earendil-works/pi-ai", () => ({ StringEnum: schema }));
-mock.module("@earendil-works/pi-coding-agent", () => ({ DEFAULT_MAX_BYTES: 50000, DEFAULT_MAX_LINES: 2000, formatSize: String, truncateHead: schema }));
+initTheme("dark");
 mock.module("../web-smart-fetch/src/config.ts", () => ({ loadConfig: () => ({ firecrawlApiKey: "test", firecrawlMinimumCredits: 1, maxConcurrentFetches: 2 }) }));
 mock.module("../web-smart-fetch/src/fetch-url.ts", () => ({ fetchUrl: schema }));
 mock.module("../web-smart-fetch/src/firecrawl.ts", () => ({

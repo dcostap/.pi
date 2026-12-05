@@ -2,12 +2,6 @@ import { test, expect, mock } from "bun:test";
 
 let config: Record<string, any> = {};
 mock.module("../web-smart-fetch/src/config.ts", () => ({ loadConfig: () => ({ ...config }) }));
-mock.module("@earendil-works/pi-tui", () => ({
-  Text: class {}, getCapabilities: () => ({ hyperlinks: false }), hyperlink: (text: string) => text,
-}));
-mock.module("typebox", () => ({
-  Type: { Object: (value: unknown) => value, String: (value: unknown) => value, Optional: (value: unknown) => value },
-}));
 const { default: register } = await import("../web-smart-fetch/src/index.ts");
 
 function activate(apiKey?: string) {

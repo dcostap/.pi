@@ -52,7 +52,10 @@ function fixture(fullscreen = true, content?: Component, options: TuiAltScreenOp
 	}
 	tui.setFocus(prompt);
 	tui.start();
-	const render = () => (tui as any).doRender();
+	const render = () => {
+		tui.requestRender();
+		(tui as any).doRender();
+	};
 	render();
 
 	let shortcut!: (ctx: any) => Promise<void>;

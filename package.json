@@ -1,5 +1,8 @@
 {
   "private": true,
+  "scripts": {
+    "test:extensions": "bash test-extensions.sh"
+  },
   "devDependencies": {
     "@earendil-works/pi-coding-agent": "1.6.0",
     "@earendil-works/pi-tui": "1.6.0"

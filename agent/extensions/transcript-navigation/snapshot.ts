@@ -5,8 +5,15 @@ type ScrollView = { scrollTop: number; scrollTo?(top: number, options: { disable
 type RenderedComponent = {
 	constructor: { name: string };
 	text?: string;
+	childLines?: { children: RenderedComponent[]; parts: string[][] };
 	mouseLayout?: { children: { component: RenderedComponent; height: number }[] };
 };
+
+function renderedChildren(component: RenderedComponent) {
+	const layout = component.childLines;
+	return layout ? layout.children.map((component, i) => ({ component, height: layout.parts[i]!.length }))
+		: component.mouseLayout?.children ?? []; // Pi 1.0
+}
 type LayoutBox = {
 	scrollView?: ScrollView; scrollContentLines?: readonly string[]; children: LayoutBox[];
 	component?: RenderedComponent; rect?: { y: number; height: number };
@@ -26,9 +33,9 @@ function textBlocks(box: LayoutBox, lines: string[], top: number): TranscriptBlo
 		const name = component.constructor.name;
 		if (name === "AssistantMessageComponent") {
 			// Direct Markdown children are text. Thinking uses a MouseRegion wrapper.
-			for (const child of component.mouseLayout?.children ?? []) {
+			for (const child of renderedChildren(component)) {
 				let contentRow = row;
-				for (const content of child.component.mouseLayout?.children ?? []) {
+				for (const content of renderedChildren(child.component)) {
 					if (content.component.constructor.name === "Markdown") add(contentRow, content.height);
 					contentRow += content.height;
 				}
@@ -37,13 +44,13 @@ function textBlocks(box: LayoutBox, lines: string[], top: number): TranscriptBlo
 			return;
 		}
 		if (name === "UserMessageComponent") {
-			for (const child of component.mouseLayout?.children ?? []) {
+			for (const child of renderedChildren(component)) {
 				if (child.component.constructor.name === "Markdown" && component.text?.trim()) add(row, child.height);
 				row += child.height;
 			}
 			return;
 		}
-		for (const child of component.mouseLayout?.children ?? []) {
+		for (const child of renderedChildren(component)) {
 			visitComponent(child.component, row);
 			row += child.height;
 		}
