@@ -9,6 +9,13 @@
 //   loop runs it, and the result goes back to `agy` when pi calls the provider again;
 // - the answer to the last prompt ends the turn.
 // Between two provider calls nothing is lost: the queue keeps what `agy` sends meanwhile.
+//
+// A timer (`agy`'s `schedule` tool) runs in the background: the model ends its turn and
+// `agy` keeps the prompt open until the timer fires. pi shows the timer row as done at
+// once. When the model stops and only timers remain, the turn parks: the pi message ends
+// and pi is free, but the prompt stays open. A new message from the person joins it as a
+// steer, which keeps the timers. When `agy` works again on its own, the turn asks pi for a
+// new turn (a wake) and shows the work there.
 
 import { randomBytes } from "node:crypto";
 import type { AssistantMessage, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
@@ -37,6 +44,10 @@ type Item =
 
 type PendingCall = { resolve: (result: McpResult) => void; relayed: boolean; timer: NodeJS.Timeout };
 
+/** `agy`'s own timer tool. It runs in the background until the timer fires. */
+const TIMER_TOOL = "schedule";
+const WAKE_TEXT = "Antigravity continued on its own.";
+
 const QUOTA_WORDS = /RESOURCE_EXHAUSTED|\b429\b/i;
 const QUOTA =
 	"Antigravity: Google answered RESOURCE_EXHAUSTED (code 429): your plan's quota exceeded for now, or Gemini is too busy. Wait a little or switch to another model, then send your message again.";
@@ -45,6 +56,10 @@ export interface TurnHost {
 	readonly conversationId: string;
 	readonly relayMs: number;
 	prompt(blocks: Record<string, unknown>[]): Promise<any>;
+	/** How long `agy` stays quiet after a model step before a turn that waits on a timer parks. */
+	readonly quietMs: number;
+	/** Asks pi for a new turn: `agy` works again on a parked turn. */
+	wake(text: string): void;
 	cancel(): void;
 	stopProcess(): void;
 	/** The token of the pi message the native conversation ends with, once the turn is over. */
@@ -84,6 +99,15 @@ export class Turn {
 	private readonly relayed = new Map<string, McpResult>();
 	private readonly awaiting = new Map<string, (result: McpResult) => void>();
 	private readonly awaitingPromise = new Map<string, Promise<McpResult>>();
+	/** Timers that did not fire yet, by ACP id, with the prompt `agy` wakes the model with. */
+	private readonly timers = new Map<string, string>();
+	/** pi's message ended while `agy` waits on a timer. */
+	private parkedNow = false;
+	/** A parked turn asked pi for a wake. */
+	private wakingNow = false;
+	/** The last ACP update was the end of a model step (`usage_update`). */
+	private stepEnded = false;
+	private quiet: NodeJS.Timeout | undefined;
 	contextUsed: number | undefined;
 	thinkingLevel: string | undefined;
 
@@ -98,6 +122,31 @@ export class Turn {
 	/** `agy` still works on a prompt of this turn. Permissions and tool calls count only then. */
 	get nativeActive(): boolean {
 		return this.outstanding > 0;
+	}
+
+	/** pi's message ended, but `agy` keeps the prompt open for a timer. */
+	get parked(): boolean {
+		return this.parkedNow;
+	}
+
+	/** A parked turn asked pi for a new turn. */
+	get waking(): boolean {
+		return this.wakingNow;
+	}
+
+	/** pi starts a turn on a parked one: a wake, or a new message from the person. */
+	resume(): void {
+		if (!this.parkedNow) return;
+		this.parkedNow = false;
+		this.wakingNow = false;
+		// The native conversation moves past the parked message: claim the tip until pi records it.
+		this.host.tip("");
+	}
+
+	/** An ACP update for this turn arrived. A turn that waits on a timer parks once `agy` is quiet. */
+	touch(kind: string): void {
+		this.stepEnded = kind === "usage_update";
+		this.armQuiet();
 	}
 
 	/** Takes the pi stream of one provider call and drains the queue into it. */
@@ -133,6 +182,39 @@ export class Turn {
 			}
 		}
 		this.pump();
+		this.armQuiet();
+	}
+
+	private armQuiet(): void {
+		clearTimeout(this.quiet);
+		this.quiet = undefined;
+		if (this.timers.size === 0 || this.closed || this.parkedNow) return;
+		this.quiet = setTimeout(() => this.maybePark(), this.host.quietMs);
+		this.quiet.unref?.();
+	}
+
+	/**
+	 * `agy` sends no event when the model ends its turn while a timer waits. The sign is a
+	 * model step that ended (`usage_update`) with nothing after it, while pi waits for more
+	 * and every other action is done.
+	 */
+	private maybePark(): void {
+		this.quiet = undefined;
+		if (this.closed || this.parkedNow || !this.stepEnded || !this.stream || this.queue.length > 0) return;
+		if (this.outstanding === 0 || this.timers.size === 0 || this.pending.size > 0) return;
+		for (const action of this.actions.values()) if (!action.done) return;
+		this.host.log("park: agy waits on a timer");
+		this.parkedNow = true;
+		this.finish("stop");
+	}
+
+	/** `agy` works again on a parked turn: ask pi for a turn that shows it. */
+	private requestWake(text: string): void {
+		if (!this.parkedNow || this.wakingNow || this.closed) return;
+		this.wakingNow = true;
+		this.host.log("wake: agy works again on a parked turn");
+		this.host.tip("");
+		this.host.wake(text);
 	}
 
 	/** Sends a prompt into the turn: the first one, or a steer while it runs. */
@@ -142,6 +224,8 @@ export class Turn {
 		const end = this.queue.findIndex((item) => item.type === "end");
 		if (end >= 0) this.queue.splice(end, 1);
 		this.ending = false;
+		// The model has a new step to do: the step that ended before this prompt does not count.
+		this.stepEnded = false;
 		this.outstanding++;
 		const outcome: { answer?: any; error?: unknown; settled: boolean } = { settled: false };
 		this.outcomes.push(outcome);
@@ -171,6 +255,11 @@ export class Turn {
 			if (tip !== undefined && !this.noTip && this.outcomes.every((outcome) => outcome.error === undefined)) this.host.tip(tip);
 			return this.maybeFinished();
 		}
+		// Parked, and `agy` ended without new work: pi already shows the whole turn.
+		if (this.parkedNow && !this.wakingNow) {
+			this.close();
+			return this.maybeFinished();
+		}
 		if (this.ending) return;
 		this.ending = true;
 		// A steer ends the earlier prompt at once, without usage. The newest prompt decides:
@@ -190,6 +279,7 @@ export class Turn {
 		const last = this.queue[this.queue.length - 1];
 		if (last?.type === kind) last.text += text;
 		else this.push({ type: kind, text });
+		this.requestWake(WAKE_TEXT);
 	}
 
 	/** A native `agy` action started. pi shows it as an `agy_action` call. */
@@ -209,11 +299,26 @@ export class Turn {
 		if (input !== undefined) args.input = input;
 		if (Array.isArray(update.locations) && update.locations.length) args.paths = update.locations.map((location: any) => location?.path).filter(Boolean);
 		this.push({ type: "call", id, name: ACTION_TOOL, args });
+		if (name === TIMER_TOOL && update.status !== "completed" && update.status !== "failed") {
+			// The model goes on at once, so pi does too. The timer's end is a wake, not a result.
+			this.timers.set(acpId, timerPrompt(input));
+			action.done = true;
+			action.output = timerText(input);
+			return;
+		}
 		this.actionUpdated(update);
 	}
 
 	actionUpdated(update: any): void {
-		const action = this.actionsByAcp.get(String(update.toolCallId ?? ""));
+		const acpId = String(update.toolCallId ?? "");
+		const timer = this.timers.get(acpId);
+		if (timer !== undefined) {
+			if (update.status !== "completed" && update.status !== "failed") return;
+			this.timers.delete(acpId);
+			this.requestWake(timer ? `Antigravity timer fired: ${timer}` : WAKE_TEXT);
+			return;
+		}
+		const action = this.actionsByAcp.get(acpId);
 		if (!action || action.done) return;
 		if (update.status !== "completed" && update.status !== "failed") return;
 		action.done = true;
@@ -326,6 +431,12 @@ export class Turn {
 	/** The program stopped while the turn ran. */
 	lost(reason: string): void {
 		if (this.closed) return;
+		// Parked: pi already shows the whole turn, and the timers are gone with the program.
+		if (this.parkedNow && !this.wakingNow) {
+			this.close();
+			this.maybeFinished();
+			return;
+		}
 		const message = `${reason} The turn ended early. Some of its actions may have run, so check the result. Nothing was sent again.`;
 		this.noTip = true;
 		this.queue = this.queue.filter((item) => item.type === "text" || item.type === "thinking");
@@ -346,6 +457,7 @@ export class Turn {
 
 	private push(item: Item): void {
 		this.queue.push(item);
+		this.requestWake(WAKE_TEXT);
 		this.pump();
 	}
 
@@ -460,6 +572,8 @@ export class Turn {
 		if (this.closed) return;
 		this.closed = true;
 		this.queue = [];
+		clearTimeout(this.quiet);
+		this.timers.clear();
 		for (const { signal, listener } of this.signals.splice(0)) signal.removeEventListener("abort", listener);
 		for (const [id, pending] of this.pending) {
 			clearTimeout(pending.timer);
@@ -510,6 +624,22 @@ export class Turn {
 			timestamp: Date.now(),
 		};
 	}
+}
+
+/** The prompt a timer wakes the model with. */
+function timerPrompt(input: any): string {
+	return typeof input?.Prompt === "string" ? input.Prompt : "";
+}
+
+/** The row text of a timer that `agy` started. */
+function timerText(input: any): string {
+	const seconds = Number(input?.DurationSeconds);
+	if (Number.isFinite(seconds) && seconds > 0) {
+		const time = seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
+		return `Timer set: ${time}. Antigravity continues when it fires.`;
+	}
+	if (typeof input?.CronExpression === "string") return `Schedule set: ${input.CronExpression}. Antigravity continues when it fires.`;
+	return "Timer set. Antigravity continues when it fires.";
 }
 
 function errorResult(text: string): McpResult {

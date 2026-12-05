@@ -46,6 +46,7 @@ const settings: BridgeSettings = {
 	command: findAgy,
 	relayMs: Number(process.env.AGY_BRIDGE_RELAY_MS) || 150_000,
 	idleMs: Number(process.env.AGY_BRIDGE_IDLE_MS) || 10 * 60_000,
+	quietMs: Number(process.env.AGY_BRIDGE_QUIET_MS) || 1_500,
 	log,
 };
 
@@ -140,6 +141,8 @@ export default function (pi: ExtensionAPI) {
 		} as any);
 	};
 	register(savedCatalog());
+	// A parked turn whose timer fired: pi starts a turn that shows what `agy` does now.
+	settings.wake = (text) => pi.sendMessage({ customType: "antigravity-timer", content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
 	settings.onCatalog = (catalog) => {
 		log(`agy offers: ${catalog.join(", ")}`);
 		register(catalog);

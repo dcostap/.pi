@@ -41,7 +41,11 @@ export type BridgeSettings = {
 	command: () => string[] | undefined;
 	relayMs: number;
 	idleMs: number;
+	/** How long `agy` stays quiet before a turn that waits on a timer parks. */
+	quietMs: number;
 	log: (text: string) => void;
+	/** Starts a pi turn with this text, shown as a custom message. */
+	wake?: (text: string) => void;
 	/** `agy` reported a catalog that differs from the saved one. */
 	onCatalog?: (catalog: string[]) => void;
 };
@@ -158,6 +162,8 @@ export class Conversation {
 	private calls = 0;
 	/** The pi model (provider/id) the current turn runs for. */
 	private turnModel: string | undefined;
+	/** Texts of the wake messages this bridge asked pi for. They never go to `agy`. */
+	private readonly wakes = new Set<string>();
 
 	constructor(readonly piSessionId: string, private readonly settings: BridgeSettings) {
 		this.server = new ToolServer((name, args) => this.onToolCall(name, args));
@@ -181,16 +187,21 @@ export class Conversation {
 		const messages: any[] = context.messages.filter((message: any) => message.role !== "system");
 
 		// pi's results for this turn's tool calls: hand them to `agy` and go on streaming.
+		// A parked turn goes on too: on a wake, or with a new message, which joins it as a
+		// steer so that `agy` keeps its timers.
 		const turn = this.turn;
 		if (turn && !turn.over) {
 			let last = messages.length - 1;
 			while (last >= 0 && messages[last].role === "user") last--;
 			const results: any[] = [];
 			for (let i = last; i >= 0 && messages[i].role === "toolResult"; i--) results.unshift(messages[i]);
+			const joins = turn.parked && results.length === 0;
 			// Only the model the turn started on continues it.
-			if (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId)) && this.turnModel === `${model.provider}/${model.id}`) {
+			if ((joins || (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId)))) && this.turnModel === `${model.provider}/${model.id}`) {
 				const toolResults = results.map((result) => result.toolCallId);
-				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)));
+				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)) && !this.isWake(message));
+				// A parked turn with nothing new (a late wake message): nothing to show.
+				if (joins && steers.length === 0 && !turn.waking) return this.answerEmpty(model, stream);
 				let blocks = steers.flatMap(userBlocks);
 				// Extensions see each request. A steer is a prompt, so they may replace it too.
 				try {
@@ -212,6 +223,7 @@ export class Conversation {
 					turn.abort();
 					throw new Error(NOT_RECORDED);
 				}
+				if (joins) turn.resume();
 				if (blocks.length > 0) turn.send(blocks);
 				for (const result of results) turn.deliver(result.toolCallId, toolResultOf(result));
 				turn.attach(stream, model, options?.signal);
@@ -235,8 +247,10 @@ export class Conversation {
 		// as history with an unknown result, never as a new instruction.
 		let tail = messages.length;
 		while (tail > 0 && messages[tail - 1].role === "user") tail--;
-		const trailing = messages.slice(tail);
+		const trailing = messages.slice(tail).filter((message) => !this.isWake(message));
 		const active = trailing.filter((message) => !this.sent.has(sentKey(message)));
+		// A wake that came after its turn ended: nothing is left to show.
+		if (trailing.length === 0 && tail < messages.length) return this.answerEmpty(model, stream);
 		if (active.length === 0) {
 			this.settings.log(trailing.length > 0 ? "refused a resend of a turn that already reached agy" : "refused a call with no new user message");
 			throw new Error(trailing.length > 0 ? NO_RESEND : NO_MESSAGE);
@@ -348,6 +362,26 @@ export class Conversation {
 		return this.calls > 0 || (this.turn !== undefined && !this.turn.over);
 	}
 
+	private isWake(message: any): boolean {
+		return message?.role === "user" && this.wakes.has(textOf(message.content));
+	}
+
+	private answerEmpty(model: Model<any>, stream: AssistantMessageEventStream): void {
+		const output: any = {
+			role: "assistant",
+			content: [],
+			api: model.api,
+			provider: model.provider,
+			model: model.id,
+			usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 } },
+			stopReason: "stop",
+			timestamp: Date.now(),
+		};
+		stream.push({ type: "start", partial: output });
+		stream.push({ type: "done", reason: "stop", message: output });
+		stream.end();
+	}
+
 	/** Adds user messages to the session's record of what reached `agy`, on disk first. */
 	private recordSent(messages: any[]): boolean {
 		const keys = messages.map(sentKey);
@@ -432,7 +466,12 @@ export class Conversation {
 		return {
 			conversationId: live.conversationId,
 			relayMs: this.settings.relayMs,
+			quietMs: this.settings.quietMs,
 			log: this.settings.log,
+			wake: (text) => {
+				this.wakes.add(text);
+				this.settings.wake?.(text);
+			},
 			// The answer counts only after the notifications that came before it.
 			prompt: (blocks) =>
 				live.acp.request("session/prompt", { sessionId: live.conversationId, prompt: blocks }).then(
@@ -669,6 +708,7 @@ export class Conversation {
 			return;
 		}
 		if (turn.over) return;
+		turn.touch(String(update.sessionUpdate ?? ""));
 		// pi's stream observers see the raw event before pi sees its result.
 		const call = this.call;
 		if (call?.options?.onProviderStreamEvent) {

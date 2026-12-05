@@ -15,6 +15,10 @@
 //   { "rejectNextSteer": true }  the next steer prompt is refused
 //   { "afterEnd": { "delayMs": 200 } } sends text on its own after the turn ends
 //   { "afterEnd": { "sameChunk": true } } writes the answer and a permission request at once
+//   { "timer": { "ms", "seconds", "prompt", "replyMs", "fire": [steps] } }  like agy's
+//       `schedule`: an in_progress tool call; once the steps end, the prompt stays open until
+//       the timer fires (a steer meanwhile gets "reply: <text>" after replyMs), then the call
+//       completes and `fire` runs
 // Conversations persist as files in FAKE_AGY_STATE, so session/resume works across runs.
 
 import { randomUUID } from "node:crypto";
@@ -97,6 +101,10 @@ async function runStep(sessionId, step, turn) {
 	} else if (step.switchModel) {
 		session.model = step.switchModel;
 		notify(sessionId, { sessionUpdate: "config_option_update", configOptions: configOptions(session) });
+	} else if (step.timer) {
+		const base = { toolCallId: `call_${randomUUID()}`, name: "schedule", kind: "other", title: "Run schedule", rawInput: { DurationSeconds: step.timer.seconds ?? 60, Prompt: step.timer.prompt ?? "check" } };
+		notify(sessionId, { sessionUpdate: "tool_call", status: "in_progress", ...base });
+		turn.timer = { at: Date.now() + (step.timer.ms ?? 1000), base, replyMs: step.timer.replyMs, fire: step.timer.fire ?? [] };
 	} else if (step.rejectNextSteer) turn.rejectNextSteer = true;
 	else if (step.echoSteer) notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `steer received: ${turn.steers.join(" | ")}` } });
 	else if (step.waitForSteer) {
@@ -167,6 +175,26 @@ async function runPrompt(id, params) {
 		for (const step of rule.steps ?? []) {
 			if (turn.cancelled && !step.waitForCancel) break;
 			await runStep(sessionId, step, turn);
+		}
+		// Like agy: the prompt stays open until the timer fires. A steer meanwhile gets an
+		// answer and keeps the timer; a cancel deletes it.
+		if (turn.timer) {
+			let answered = 0;
+			while (!turn.cancelled && Date.now() < turn.timer.at) {
+				while (answered < turn.steers.length) {
+					const text = turn.steers[answered++];
+					await sleep(turn.timer.replyMs ?? 0);
+					notify(sessionId, { sessionUpdate: "agent_message_chunk", content: { type: "text", text: `reply: ${text}` } });
+					notify(sessionId, { sessionUpdate: "usage_update", used: 5000, size: 1048576 });
+				}
+				await sleep(20);
+			}
+			if (turn.cancelled) record({ event: "timer_deleted" });
+			else {
+				record({ event: "timer_fired" });
+				notify(sessionId, { sessionUpdate: "tool_call_update", ...turn.timer.base, status: "completed" });
+				for (const step of turn.timer.fire) await runStep(sessionId, step, turn);
+			}
 		}
 	} catch (error) {
 		record({ event: "step_error", message: String(error) });

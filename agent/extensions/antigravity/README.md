@@ -23,6 +23,17 @@ This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan 
 - A quota error from Google (`RESOURCE_EXHAUSTED`, code 429) shows as a clear "quota exceeded" error. pi does not retry it.
 - A pi tool call that runs longer than 150 s answers "still running" with a call id. `agy` then calls `await_result`, because `agy` stops waiting on an MCP call after 180 s.
 
+## Timers
+
+`agy`'s `schedule` tool sets a timer that runs in the background. The model then ends its turn, and the timer wakes it later. Over ACP, `agy` keeps the prompt open until the timer fires and sends no event when the model stops.
+
+- The timer row in pi ends at once ("Timer set: 7 min").
+- When the last model step ended (`usage_update`), every other action is done and `agy` stays quiet for 1.5 s, the pi turn ends. `agy`'s prompt stays open: the turn is parked.
+- A new message while a turn is parked goes to `agy` as a steer, not as a cancel, so the timers stay.
+- When `agy` works again on its own (the timer fired), pi starts a turn with the message "Antigravity timer fired: …" and shows the work there. This message never goes to `agy`.
+- Esc during a turn cancels it in `agy`, and `agy` then deletes every timer. A model switch does the same.
+- A cron with `IsDaemon` can fire after `agy` ended the prompt. That is work outside a turn, which the bridge stops (see below).
+
 ## Rules it keeps
 
 These rules come from our reading of the [Antigravity terms](https://antigravity.google/terms) (section 6, as of 2026-12-05) and from public reports of bans. Google has not reviewed or approved this extension, so the rules lower the risk but cannot remove it.
@@ -33,7 +44,7 @@ These rules come from our reading of the [Antigravity terms](https://antigravity
 - It never sends a message twice. Each `agy` turn needs a new user message. pi retries some failed turns on its own, also after a tool result. The bridge refuses these retries, because the first attempt may have run. The bridge records each message on disk before it sends it. After a crash, a message that already reached `agy` goes back only as history, marked with an unknown result. This also applies when the crash came after the turn's tool calls.
 - It needs the hidden `agy_action` tool. If it is not active (for example with `--tools`), the turn fails before anything is sent.
 - Extensions see each request in `before_provider_request`, steers too, and may replace the prompt blocks. A replacement that is not a list of complete text or image blocks stops the turn before anything is sent. `provider_stream_event` observers see each `agy` event before pi shows its result.
-- It stops work that `agy` starts on its own between turns, such as the idle check-in of `agy` 1.5.22–1.5.24. It also closes `agy` after 10 minutes without a turn.
+- It stops work that `agy` starts on its own between turns, such as the idle check-in of `agy` 1.5.22–1.5.24. A timer that the model set in a turn is not such work: see Timers. The bridge also closes `agy` after 10 minutes without a turn, but not while a turn waits on a timer.
 
 ## Permissions
 
@@ -73,7 +84,7 @@ Data: `~/.pi/agent/antigravity/gemini` is the `--gemini-dir` for `agy`. It keeps
 
 Before each start, the bridge copies four settings from your own `agy` config (`~/.gemini/config/config.json`) into that folder: `permissionPreset`, `autoExecutionPolicy`, `nonWorkspaceFileAccessPolicy` and `enableTerminalSandbox`. So `agy` in pi decides when to ask, whether to sandbox commands and whether to read files outside the workspace as you set it in the Antigravity app, on every computer. A setting that is not in your config, or a deleted config, returns to `agy`'s default. `settings.ts` does this. When `agy` still asks, the bridge answers by the rule under Permissions, without showing you the question. This is not the same as a confirmation in the app.
 
-Settings (environment): `AGY_BRIDGE_USER_CONFIG` (the `agy` config to copy settings from), `AGY_BRIDGE_COMMAND` (a JSON array that replaces the `agy` command), `AGY_BRIDGE_DEBUG=1` (log to `~/.pi/agent/antigravity/bridge.log`), `AGY_BRIDGE_LOG` (log file path), `AGY_BRIDGE_RELAY_MS`, `AGY_BRIDGE_IDLE_MS`, `AGY_BRIDGE_GEMINI_DIR`, `AGY_BRIDGE_TIPS_DIR`.
+Settings (environment): `AGY_BRIDGE_USER_CONFIG` (the `agy` config to copy settings from), `AGY_BRIDGE_COMMAND` (a JSON array that replaces the `agy` command), `AGY_BRIDGE_DEBUG=1` (log to `~/.pi/agent/antigravity/bridge.log`), `AGY_BRIDGE_LOG` (log file path), `AGY_BRIDGE_RELAY_MS`, `AGY_BRIDGE_IDLE_MS`, `AGY_BRIDGE_QUIET_MS` (the quiet time before a turn that waits on a timer parks), `AGY_BRIDGE_GEMINI_DIR`, `AGY_BRIDGE_TIPS_DIR`.
 
 ## Tests
 

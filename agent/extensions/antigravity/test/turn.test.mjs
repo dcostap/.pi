@@ -13,6 +13,11 @@ function host(overrides = {}) {
 		prompts,
 		tips: [],
 		cancelled: 0,
+		wakes: [],
+		quietMs: 50,
+		wake(text) {
+			value.wakes.push(text);
+		},
 		log: () => {},
 		prompt(blocks) {
 			return new Promise((resolve, reject) => prompts.push({ blocks, resolve, reject }));
@@ -189,6 +194,49 @@ const tests = {
 		h.prompts[0].resolve({ stopReason: "cancelled" });
 		await turn.finished;
 		assert.equal(first.final().message.responseId, `agy:conv1:${h.tips[0]}`);
+	},
+
+	async "a parked turn that agy ends without new work closes quietly, with the parked message as tip"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.actionStarted({ toolCallId: "t1", name: "schedule", title: "Run schedule", status: "in_progress", rawInput: { DurationSeconds: 90, Prompt: "check" } });
+		await first.done;
+		const call = first.final().message.content.find((part) => part.type === "toolCall");
+		const action = await turn.waitAction(call.id, undefined);
+		assert.equal(action.output, "Timer set: 90 s. Antigravity continues when it fires.");
+		const second = stream();
+		turn.attach(second, MODEL, undefined);
+		turn.text("text", "ARMED");
+		turn.touch("usage_update");
+		await second.done;
+		assert.equal(second.final().message.stopReason, "stop");
+		assert.equal(turn.parked, true);
+		h.prompts[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } });
+		await turn.finished;
+		assert.deepEqual(h.wakes, []);
+		assert.equal(second.final().message.responseId, `agy:conv1:${h.tips.at(-1)}`);
+	},
+
+	async "a parked turn whose program stops closes quietly"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream();
+		turn.attach(first, MODEL, undefined);
+		turn.send([{ type: "text", text: "go" }]);
+		turn.actionStarted({ toolCallId: "t1", name: "schedule", title: "Run schedule", status: "in_progress", rawInput: {} });
+		await first.done;
+		const second = stream();
+		turn.attach(second, MODEL, undefined);
+		turn.touch("usage_update");
+		await second.done;
+		turn.lost("Antigravity stopped.");
+		h.prompts[0].reject(new Error("Antigravity stopped."));
+		await turn.finished;
+		assert.equal(turn.over, true);
+		assert.deepEqual(h.wakes, []);
 	},
 
 	async "an abort whose prompt then fails leaves the tip empty"() {

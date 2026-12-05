@@ -337,6 +337,58 @@ const tests = {
 		});
 	},
 
+	async "a timer frees pi when the model stops, and its firing wakes pi with the agent's work"() {
+		// agy's step after the timer call starts late: no park while the model has not spoken.
+		const arm = { match: "^arm$", steps: [{ timer: { ms: 3_000, seconds: 420, prompt: "check sunny", fire: [{ text: "PONG" }, { context: 6000 }] } }, { waitMs: 800 }, { text: "ARMED" }, { context: 5000 }] };
+		const w = world("timer", [arm]);
+		await withPi(w, { envMore: { AGY_BRIDGE_QUIET_MS: "300" } }, async (pi) => {
+			const started = Date.now();
+			await pi.prompt("arm");
+			assert.ok(Date.now() - started < 2_800, "pi was free before the timer fired");
+			let messages = await pi.messages();
+			const row = messages.find((message) => message.role === "toolResult" && message.toolName === "agy_action");
+			assert.equal(textOf(row.content), "Timer set: 7 min. Antigravity continues when it fires.");
+			assert.equal(row.isError, false);
+			assert.equal(textOf(lastAssistant(messages).content), "ARMED");
+			assert.equal(lastAssistant(messages).stopReason, "stop");
+			const from = pi.events.length;
+			await pi.waitEvent((event) => event.type === "agent_settled", { from, timeoutMs: 10_000 });
+			messages = await pi.messages();
+			const wake = messages.find((message) => message.role === "custom");
+			assert.equal(wake.customType, "antigravity-timer");
+			assert.equal(textOf(wake.content), "Antigravity timer fired: check sunny");
+			assert.equal(textOf(lastAssistant(messages).content), "PONG");
+			assert.equal(lastAssistant(messages).stopReason, "stop");
+			assert.equal(lastAssistant(messages).usage.totalTokens, 6000);
+			assert.equal(prompts(w).length, 1, "the wake message never goes to agy");
+			assert.equal(agyReceived(w, "session/cancel").length, 0);
+			// The next message is a normal turn.
+			await pi.prompt("after");
+			assert.equal(lastBlock(prompts(w).at(-1)), "after");
+			assert.equal(textOf(lastAssistant(await pi.messages()).content), "ok");
+		});
+	},
+
+	async "a message while a timer waits goes to agy as a steer, and the timer still fires"() {
+		// The reply starts later than the quiet time: the step that ended before the steer does not count.
+		const arm = { match: "^arm$", steps: [{ timer: { ms: 4_000, prompt: "check", replyMs: 800, fire: [{ text: "PONG" }, { context: 6000 }] } }, { text: "ARMED" }, { context: 5000 }] };
+		const w = world("timer-steer", [arm]);
+		await withPi(w, { envMore: { AGY_BRIDGE_QUIET_MS: "300" } }, async (pi) => {
+			await pi.prompt("arm");
+			await pi.prompt("hello");
+			let messages = await pi.messages();
+			assert.equal(textOf(lastAssistant(messages).content), "reply: hello");
+			assert.ok(!messages.some((message) => message.role === "custom"), "the reply to the steer needed no wake");
+			assert.deepEqual(readJsonl(w.agyLog).filter((entry) => entry.event === "steer").map((entry) => entry.text), ["hello"]);
+			const from = pi.events.length;
+			await pi.waitEvent((event) => event.type === "agent_settled", { from, timeoutMs: 10_000 });
+			messages = await pi.messages();
+			assert.equal(textOf(lastAssistant(messages).content), "PONG");
+			assert.ok(readJsonl(w.agyLog).some((entry) => entry.event === "timer_fired"));
+			assert.equal(agyReceived(w, "session/cancel").length, 0);
+		});
+	},
+
 	async "permissions: one-time grants inside a turn only, never persistent, nothing when idle"() {
 		const w = world("permission", [
 			{
