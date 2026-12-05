@@ -4,7 +4,9 @@
     "test:extensions": "bash test-extensions.sh"
   },
   "devDependencies": {
+    "@earendil-works/pi-ai": "1.6.0",
     "@earendil-works/pi-coding-agent": "1.6.0",
-    "@earendil-works/pi-tui": "1.6.0"
+    "@earendil-works/pi-tui": "1.6.0",
+    "typebox": "1.3.27"
   }
 }
