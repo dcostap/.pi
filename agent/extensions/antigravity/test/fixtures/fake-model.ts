@@ -67,6 +67,38 @@ export default function (pi: ExtensionAPI) {
 		},
 	} as any);
 
+	// An extension section and tool that a command removes, for the setup-change tests.
+	// FAKE_MARKER=1 turns them on at start.
+	let marker = process.env.FAKE_MARKER === "1";
+	pi.on("before_agent_start", (event: any) => {
+		const sections = event.systemPromptOptions.sections;
+		if (marker) {
+			sections.house_rule = "The house word is BLUE.";
+			sections.pet_rule = "The pet is a CAT.";
+		} else if (process.env.FAKE_MARKER === "1") {
+			sections.house_rule = "The house word is GREEN.";
+			delete sections.pet_rule;
+		}
+	});
+	pi.registerCommand("test-marker-off", {
+		description: "test only",
+		handler: async () => {
+			marker = false;
+			pi.setActiveTools(pi.getActiveTools().filter((name: string) => name !== "marker_tool"));
+		},
+	});
+	if (marker) {
+		pi.registerTool({
+			name: "marker_tool",
+			label: "Marker",
+			description: "Return the marker.",
+			parameters: Type.Object({}),
+			async execute() {
+				return { content: [{ type: "text", text: "marker" }], details: {} };
+			},
+		} as any);
+	}
+
 	// Moves the session leaf, like /tree, for the branch tests.
 	pi.registerCommand("test-goto", {
 		description: "test only",

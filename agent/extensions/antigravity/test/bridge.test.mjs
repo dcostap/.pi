@@ -388,6 +388,41 @@ const tests = {
 		});
 	},
 
+	async "a bare pi sends no section of its own to agy"() {
+		// With no extensions, context files, skills or templates, every section is pi's own.
+		const w = world("bare", [answer("hi")]);
+		await withPi(w, { args: ["-nc", "-ns", "-np"] }, async (pi) => {
+			await pi.prompt("hi");
+			const system = (await pi.messages())[0];
+			const guide = agyReceived(w, "session/new")[0].params._meta.antigravity.systemPrompt.append;
+			for (const [name, text] of Object.entries(system.sections ?? {})) {
+				assert.ok(!guide.includes(String(text).trim()), `pi's own section "${name}" reached agy; add it to PI_OWN_SECTIONS`);
+			}
+			assert.match(guide, /^<host_tools>/, `the guide holds more than the bridge note:
+${guide.slice(0, 300)}`);
+		});
+	},
+
+	async "an extension section and tool that go away mid-session leave agy's guide and tools"() {
+		const w = world("marker", [answer("one"), answer("two")]);
+		await withPi(w, { args: ["-nc", "-ns", "-np"], envMore: { FAKE_MARKER: "1" } }, async (pi) => {
+			await pi.prompt("one");
+			const first = agyReceived(w, "session/new")[0].params._meta.antigravity.systemPrompt.append;
+			assert.match(first, /house word is BLUE/);
+			assert.match(first, /pet is a CAT/);
+			assert.ok(readJsonl(w.agyLog).find((entry) => entry.event === "tools").tools.includes("marker_tool"));
+			await pi.prompt("/test-marker-off");
+			await pi.prompt("two");
+			const resumed = agyReceived(w, "session/resume");
+			assert.equal(resumed.length, 1, "a setup change should resume the conversation in a new program");
+			const second = resumed[0].params._meta.antigravity.systemPrompt.append;
+			assert.match(second, /house word is GREEN/);
+			assert.doesNotMatch(second, /BLUE|CAT/);
+			assert.ok(!readJsonl(w.agyLog).filter((entry) => entry.event === "tools").at(-1).tools.includes("marker_tool"));
+			assert.deepEqual(promptTexts(prompts(w).at(-1)), ["two"]);
+		});
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");

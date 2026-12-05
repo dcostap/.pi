@@ -11,8 +11,13 @@ import type { McpTool } from "./mcp.ts";
 export const ACTION_TOOL = "agy_action";
 export const AWAIT_TOOL = "await_result";
 
-/** pi's own prompt sections. Everything else in the system message is the person's setup. */
-const PI_BASE_SECTIONS = new Set(["preamble", "tools", "rules", "docs"]);
+/**
+ * The sections pi writes itself. Everything else in the system message comes from the
+ * person's setup: context files, skills, extensions and `--append-system-prompt` text.
+ * `agy` gets the working folder from the ACP session, so `cwd` is not needed either.
+ * test/bridge.test.mjs starts a bare pi and fails when pi writes a section not listed here.
+ */
+const PI_OWN_SECTIONS = new Set(["preamble", "tools", "rules", "docs", "cwd"]);
 
 /** Tools `agy` has natively. Exporting them too would give the model two of each. */
 const NATIVE_OVERLAP = new Set(["read", "write", "edit", "apply_patch", "bash", "ls", "find", "grep", ACTION_TOOL]);
@@ -29,7 +34,7 @@ export function composeGuide(systemMessage: any): string {
 	// own text (context files, skills, `--append-system-prompt`) comes in named sections.
 	const parts: string[] = [];
 	for (const [name, text] of Object.entries(systemMessage?.sections ?? {})) {
-		if (PI_BASE_SECTIONS.has(name) || typeof text !== "string" || !text.trim()) continue;
+		if (PI_OWN_SECTIONS.has(name) || typeof text !== "string" || !text.trim()) continue;
 		parts.push(text.trim());
 	}
 	parts.push(BRIDGE_NOTE);
