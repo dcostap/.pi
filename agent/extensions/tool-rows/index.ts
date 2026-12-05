@@ -54,7 +54,71 @@ let hovered: Row | undefined;
 let hoverSeen = false;
 let spinning = false;
 
-const call = (component: Component) => component as unknown as Call;
+/** How each call shows in its row. Antigravity's own actions show as the pi tool that does the same job. */
+const views = new WeakMap<Component, { args: unknown; view: Call | undefined }>();
+const call = (component: Component): Call => {
+	const state = component as unknown as Call;
+	if (state.toolName !== "agy_action") return state;
+	let cached = views.get(component);
+	if (cached?.args !== state.args) {
+		const shown = agyView(state.args);
+		// The view reads everything else, such as the result, from the call itself.
+		const view = shown && Object.create(state, { toolName: { value: shown.name }, args: { value: shown.args }, agy: { value: true }, hidden: { value: shown.hidden === true } });
+		views.set(component, cached = { args: state.args, view });
+	}
+	return cached.view ?? state;
+};
+
+// Antigravity (agy) runs its commands in PowerShell on Windows.
+const AGY_SHELL = process.platform === "win32" ? "powershell" : "bash";
+const SHELLS = new Set(["bash", "powershell"]);
+
+/**
+ * The pi tool that matches an Antigravity action, from the action's kind and input.
+ * `hidden` marks agy's own bookkeeping, such as a status check of its background task.
+ */
+function agyView(raw: unknown): { name: string; args: Record<string, unknown>; hidden?: boolean } | undefined {
+	if (!raw || typeof raw !== "object") return undefined;
+	const args = raw as { tool?: unknown; title?: unknown; kind?: unknown; paths?: unknown; input?: unknown };
+	const input = args.input && typeof args.input === "object" ? args.input as Record<string, unknown> : {};
+	const text = (...keys: string[]) => {
+		for (const key of keys) if (typeof input[key] === "string" && input[key]) return input[key] as string;
+		return undefined;
+	};
+	const tool = typeof args.tool === "string" ? args.tool : "agy";
+	const title = typeof args.title === "string" ? args.title : "";
+	const path = (Array.isArray(args.paths) && typeof args.paths[0] === "string" ? args.paths[0] : undefined)
+		?? text("Path", "AbsolutePath", "TargetFile", "FilePath", "DirectoryPath", "path", "file_path");
+	if (tool === "manage_task" && /^status$/i.test(text("Action") ?? "")) return { name: tool, args: { title: "status" }, hidden: true };
+	switch (args.kind) {
+		case "execute":
+			return { name: AGY_SHELL, args: { command: text("CommandLine", "Command", "command") ?? title } };
+		case "read":
+			if (path) return { name: "read", args: { path } };
+			break;
+		case "edit": {
+			if (!path) break;
+			const content = text("CodeContent", "Content", "content");
+			if (content !== undefined) return { name: "write", args: { path, content } };
+			const chunks = Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks as Record<string, unknown>[] : [];
+			const edits = chunks.map((chunk) => ({ oldText: chunk?.TargetContent, newText: chunk?.ReplacementContent }));
+			return { name: "edit", args: edits.length ? { path, edits } : { path } };
+		}
+		case "search": {
+			const pattern = text("Query", "Pattern", "query", "pattern");
+			if (pattern) return { name: "grep", args: { pattern } };
+			break;
+		}
+		case "fetch": {
+			const url = text("Url", "url");
+			if (url) return { name: "fetch", args: { url } };
+			break;
+		}
+	}
+	// Other actions keep agy's tool name. A title like "Run manage_task" says nothing more.
+	const first = Object.values(input).find((value) => typeof value === "string") as string | undefined;
+	return { name: tool, args: { title: title && title !== `Run ${tool}` ? title : first ?? "" } };
+}
 
 function setHover(tui: Tui, row?: Row): void {
 	if (hovered === row) return;
@@ -82,8 +146,6 @@ function summary(state: Call): string {
 
 /** One line for each part of a shell command, with its program names. The cache holds one result per call, because spinner frames redraw rows. */
 type CommandLine = { text: string; programs: [number, number][] };
-const MAX_COMMAND_LINES = 6;
-const MAX_WAIT_LINES = 6;
 const commands = new WeakMap<Component, { command: string; lines: CommandLine[] }>();
 function bashLines(component: Component): CommandLine[] {
 	const state = call(component);
@@ -94,9 +156,6 @@ function bashLines(component: Component): CommandLine[] {
 		// Keep tabs and new lines: the splitter needs them.
 		const texts = commandLines(command.replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""), state.cwd);
 		const lines = texts.map((text) => ({ text, programs: programSpans(text) }));
-		if (lines.length > MAX_COMMAND_LINES) {
-			lines.splice(MAX_COMMAND_LINES - 1, Infinity, { text: `⋯ +${lines.length - MAX_COMMAND_LINES + 1} more`, programs: [] });
-		}
 		commands.set(component, cached = { command, lines });
 	}
 	return cached.lines;
@@ -131,7 +190,8 @@ type EditBlock = { oldText?: unknown; newText?: unknown };
 function editCounts(state: Call) {
 	const details = state.result?.details as { patch?: unknown } | undefined;
 	if (details && typeof details.patch === "string") return countPatch(details, details.patch);
-	if (state.result && !state.isPartial) return { added: 0, removed: 0 };
+	// pi's edit reports its patch. An Antigravity edit has only its arguments.
+	if (state.result && !state.isPartial && !(state as { agy?: boolean }).agy) return { added: 0, removed: 0 };
 	const args = state.args as (EditBlock & { edits?: EditBlock[] }) | undefined;
 	let added = 0, removed = 0;
 	for (const edit of Array.isArray(args?.edits) ? args.edits : [args]) {
@@ -216,9 +276,8 @@ function waitSummary(state: Call, theme: Theme, width: number) {
 		const target = Array.isArray(ids) ? ids.filter((id) => typeof id === "string").map(oneLine).join(", ") : "";
 		return { icon, texts: [theme.fg("muted", target)] };
 	}
-	const visible = processes.length > MAX_WAIT_LINES ? processes.slice(0, MAX_WAIT_LINES - 1) : processes;
 	const duration = (ms: number) => formatDuration(ms).replace(/ 0s$/, "");
-	const texts = visible.map((process) => {
+	const texts = processes.map((process) => {
 		const elapsed = Number.isFinite(process.elapsedMs) ? duration(process.elapsedMs) : "";
 		const color = process.status === "done" ? "success" : process.status === "failed" ? "error" : "warning";
 		let outcome: string;
@@ -238,7 +297,6 @@ function waitSummary(state: Call, theme: Theme, width: number) {
 		const titleWidth = width - visibleWidth(suffix);
 		return titleWidth > 1 ? theme.fg("toolOutput", truncateToWidth(title, titleWidth)) + suffix : theme.fg(color, outcome);
 	});
-	if (visible.length < processes.length) texts.push(theme.fg("muted", `⋯ +${processes.length - visible.length} more`));
 	return { icon, texts };
 }
 
@@ -264,7 +322,7 @@ class Header implements Component {
 		}
 		const muted = (text: string) => text && theme.fg("muted", text);
 		let texts: string[];
-		if (name === "bash") {
+		if (SHELLS.has(name)) {
 			texts = bashLines(row.calls[0]!).map(({ text, programs }) => {
 				let styled = "";
 				let from = 0;
@@ -429,7 +487,9 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 		if (child instanceof ToolExecutionComponent && !call(child).hideComponent) {
 			// Keep each shell command and wait result separate.
 			const name = call(child).toolName;
-			if (row && name !== "bash" && name !== "bash_bg_wait" && call(row.calls[0]!).toolName === name) {
+			// Antigravity's bookkeeping shows no row, and does not split a group. A failed one shows.
+			if ((call(child) as { hidden?: boolean }).hidden && !call(child).result?.isError) continue;
+			if (row && !SHELLS.has(name) && name !== "bash_bg_wait" && call(row.calls[0]!).toolName === name) {
 				row.calls.push(child);
 				continue;
 			}

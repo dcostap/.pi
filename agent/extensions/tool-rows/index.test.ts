@@ -93,6 +93,37 @@ test("groups consecutive calls to the same tool into one row", () => {
 	expect(rendered.join("\n")).not.toContain("output of");
 });
 
+test("Antigravity actions show as the pi tool that does the same job", () => {
+	const { chat, tui } = setup();
+	const agy = (args: object, result = ok) => tool(chat, tui, "agy_action", args, result);
+	const shell = process.platform === "win32" ? "powershell" : "bash";
+	agy({ tool: "run_command", title: "Get-ChildItem C:/repo | Select-Object Name", kind: "execute",
+		input: { CommandLine: "Get-ChildItem C:/repo | Select-Object Name", WaitMsBeforeAsync: 5000, toolSummary: "List files" } });
+	agy({ tool: "read_file", title: "File a.ts", kind: "read", input: { Path: "C:/repo/a.ts" }, paths: ["C:/repo/a.ts"] });
+	agy({ tool: "manage_task", title: "Run manage_task", kind: "other", input: { Action: "status", TaskId: "t-1" } });
+	agy({ tool: "read_file", title: "File src/b.ts", kind: "read", input: { Path: "C:/repo/src/b.ts", StartLine: 1, EndLine: 50 } });
+	agy({ tool: "replace_file_content", title: "Edit a.ts", kind: "edit", paths: ["C:/repo/a.ts"],
+		input: { TargetFile: "C:/repo/a.ts", ReplacementChunks: [{ TargetContent: "a\n", ReplacementContent: "b\nc\n" }] } });
+	agy({ tool: "write_to_file", title: "Write c.ts", kind: "edit", input: { TargetFile: "C:/repo/c.ts", CodeContent: "x\ny\n" } });
+	agy({ tool: "grep_search", title: "Search", kind: "search", input: { Query: "TODO", SearchPath: "C:/repo" } });
+	agy({ tool: "manage_task", title: "Run manage_task", kind: "other", input: { Action: "kill", TaskId: "t-1" } });
+	expect(lines(chat)).toEqual([
+		"",
+		` ✓ ${shell} Get-ChildItem C:/repo | Select-Object Name`,
+		" ✓ read a.ts, src/b.ts",
+		" ✓ edit a.ts +2 -1",
+		" ✓ write c.ts (2 lines)",
+		" ✓ grep TODO",
+		" ✓ manage_task kill",
+	]);
+});
+
+test("a failed Antigravity status check shows", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "agy_action", { tool: "manage_task", title: "Run manage_task", kind: "other", input: { Action: "status" } }, { isError: true });
+	expect(lines(chat)).toEqual(["", " ✗ manage_task status"]);
+});
+
 test("bash rows show one line for each command part and do not group", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "bash", { command: "cd C:/repo && rg -n x src | head -5; git status" }, ok);
@@ -104,7 +135,8 @@ test("bash rows show one line for each command part and do not group", () => {
 		" ✓ bash a",
 		"        b",
 		"        c",
-		"        ⋯ +2 more",
+		"        d",
+		"        e",
 	]);
 	// Each line of the row opens it.
 	click(chat, 2);
