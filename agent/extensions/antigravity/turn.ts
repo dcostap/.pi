@@ -60,6 +60,10 @@ export interface TurnHost {
 	readonly quietMs: number;
 	/** Asks pi for a new turn: `agy` works again on a parked turn. */
 	wake(text: string): void;
+	/** No ACP update waits to be handled. */
+	settled(): boolean;
+	/** Tells the person something that no pi turn shows. */
+	notify(text: string): void;
 	cancel(): void;
 	stopProcess(): void;
 	/** The token of the pi message the native conversation ends with, once the turn is over. */
@@ -105,6 +109,8 @@ export class Turn {
 	private parkedNow = false;
 	/** A parked turn asked pi for a wake. */
 	private wakingNow = false;
+	/** What the next wake says: the timer that ended last while the turn was parked. */
+	private wakeText = WAKE_TEXT;
 	/** The last ACP update was the end of a model step (`usage_update`). */
 	private stepEnded = false;
 	private quiet: NodeJS.Timeout | undefined;
@@ -134,13 +140,16 @@ export class Turn {
 		return this.wakingNow;
 	}
 
+	/** The token of the last message pi received: on a parked turn, the parked message. */
+	get lastToken(): string {
+		return this.recorded;
+	}
+
 	/** pi starts a turn on a parked one: a wake, or a new message from the person. */
 	resume(): void {
-		if (!this.parkedNow) return;
 		this.parkedNow = false;
 		this.wakingNow = false;
-		// The native conversation moves past the parked message: claim the tip until pi records it.
-		this.host.tip("");
+		this.wakeText = WAKE_TEXT;
 	}
 
 	/** An ACP update for this turn arrived. A turn that waits on a timer parks once `agy` is quiet. */
@@ -203,18 +212,28 @@ export class Turn {
 		if (this.closed || this.parkedNow || !this.stepEnded || !this.stream || this.queue.length > 0) return;
 		if (this.outstanding === 0 || this.timers.size === 0 || this.pending.size > 0) return;
 		for (const action of this.actions.values()) if (!action.done) return;
+		// Updates that wait behind a slow stream observer are not quiet.
+		if (!this.host.settled()) return this.armQuiet();
 		this.host.log("park: agy waits on a timer");
 		this.parkedNow = true;
-		this.finish("stop");
+		// The tip stays claimed while `agy` keeps the prompt open: no other process may resume it.
+		this.finish("stop", undefined, false);
+	}
+
+	/** A parked turn ends without new work. pi already shows all of it. */
+	private closeParked(failure: string | undefined): void {
+		this.close();
+		if (!failure) this.host.tip(this.recorded);
+		if (failure) this.host.notify(failure);
+		this.maybeFinished();
 	}
 
 	/** `agy` works again on a parked turn: ask pi for a turn that shows it. */
-	private requestWake(text: string): void {
+	private requestWake(): void {
 		if (!this.parkedNow || this.wakingNow || this.closed) return;
 		this.wakingNow = true;
 		this.host.log("wake: agy works again on a parked turn");
-		this.host.tip("");
-		this.host.wake(text);
+		this.host.wake(this.wakeText);
 	}
 
 	/** Sends a prompt into the turn: the first one, or a steer while it runs. */
@@ -255,10 +274,11 @@ export class Turn {
 			if (tip !== undefined && !this.noTip && this.outcomes.every((outcome) => outcome.error === undefined)) this.host.tip(tip);
 			return this.maybeFinished();
 		}
-		// Parked, and `agy` ended without new work: pi already shows the whole turn.
+		// Parked, and `agy` ended without new work.
 		if (this.parkedNow && !this.wakingNow) {
-			this.close();
-			return this.maybeFinished();
+			const newest = this.outcomes[this.outcomes.length - 1];
+			const normal = newest?.error === undefined && newest?.answer?.stopReason === "end_turn";
+			return this.closeParked(normal ? undefined : "Antigravity ended a turn that waited on a timer. The timer will not fire.");
 		}
 		if (this.ending) return;
 		this.ending = true;
@@ -279,7 +299,7 @@ export class Turn {
 		const last = this.queue[this.queue.length - 1];
 		if (last?.type === kind) last.text += text;
 		else this.push({ type: kind, text });
-		this.requestWake(WAKE_TEXT);
+		this.requestWake();
 	}
 
 	/** A native `agy` action started. pi shows it as an `agy_action` call. */
@@ -315,7 +335,9 @@ export class Turn {
 		if (timer !== undefined) {
 			if (update.status !== "completed" && update.status !== "failed") return;
 			this.timers.delete(acpId);
-			this.requestWake(timer ? `Antigravity timer fired: ${timer}` : WAKE_TEXT);
+			if (update.status === "failed") this.host.notify(`Antigravity timer failed: ${actionOutput(update).slice(0, ACTION_OUTPUT_CHARS)}`);
+			// The wake comes with the model's next output, if any: an end alone needs no pi turn.
+			if (this.parkedNow && !this.wakingNow) this.wakeText = update.status === "failed" ? "Antigravity timer failed." : timer ? `Antigravity timer fired: ${timer}` : WAKE_TEXT;
 			return;
 		}
 		const action = this.actionsByAcp.get(acpId);
@@ -431,12 +453,8 @@ export class Turn {
 	/** The program stopped while the turn ran. */
 	lost(reason: string): void {
 		if (this.closed) return;
-		// Parked: pi already shows the whole turn, and the timers are gone with the program.
-		if (this.parkedNow && !this.wakingNow) {
-			this.close();
-			this.maybeFinished();
-			return;
-		}
+		// Parked: pi already shows the whole turn, but the timers are gone with the program.
+		if (this.parkedNow && !this.wakingNow) return this.closeParked(`${reason} A timer waited; it will not fire.`);
 		const message = `${reason} The turn ended early. Some of its actions may have run, so check the result. Nothing was sent again.`;
 		this.noTip = true;
 		this.queue = this.queue.filter((item) => item.type === "text" || item.type === "thinking");
@@ -457,7 +475,7 @@ export class Turn {
 
 	private push(item: Item): void {
 		this.queue.push(item);
-		this.requestWake(WAKE_TEXT);
+		this.requestWake();
 		this.pump();
 	}
 
@@ -636,10 +654,10 @@ function timerText(input: any): string {
 	const seconds = Number(input?.DurationSeconds);
 	if (Number.isFinite(seconds) && seconds > 0) {
 		const time = seconds >= 60 && seconds % 60 === 0 ? `${seconds / 60} min` : `${seconds} s`;
-		return `Timer set: ${time}. Antigravity continues when it fires.`;
+		return `Timer requested: ${time}. Antigravity continues when it fires.`;
 	}
 	if (typeof input?.CronExpression === "string") return `Schedule set: ${input.CronExpression}. Antigravity continues when it fires.`;
-	return "Timer set. Antigravity continues when it fires.";
+	return "Timer requested. Antigravity continues when it fires.";
 }
 
 function errorResult(text: string): McpResult {

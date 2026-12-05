@@ -26,11 +26,14 @@ const NO_MIRROR =
 const SENT_UNREADABLE =
 	"Antigravity: the bridge cannot read its record of the messages it sent in this session, so it does not send more. If you accept that an old message may be sent again, delete the record file";
 const SIGNED_OUT = "Antigravity is signed out. Run `agy` in a terminal to sign in, then retry.";
+const STEER_NOT_SENT = "Antigravity: the turn ended before your message went out. Nothing was sent. Send it again.";
 
 export type SessionEnv = {
 	cwd: string;
 	/** Whether the hidden agy_action tool is active. */
 	mirror?: boolean;
+	/** Private text substituted for custom wake messages in this request only. */
+	wakeMarker?: string;
 	notify?: (text: string, kind: "info" | "warning" | "error") => void;
 };
 
@@ -162,8 +165,9 @@ export class Conversation {
 	private calls = 0;
 	/** The pi model (provider/id) the current turn runs for. */
 	private turnModel: string | undefined;
-	/** Texts of the wake messages this bridge asked pi for. They never go to `agy`. */
-	private readonly wakes = new Set<string>();
+	/** ACP updates that wait in the event queue. */
+	private updates = 0;
+	private notify: SessionEnv["notify"];
 
 	constructor(readonly piSessionId: string, private readonly settings: BridgeSettings) {
 		this.server = new ToolServer((name, args) => this.onToolCall(name, args));
@@ -178,13 +182,20 @@ export class Conversation {
 			await this.runCall(model, context, options, stream, env);
 		} finally {
 			this.calls--;
+			// A call that started no turn (a late wake) must not leave `agy` open.
+			this.armIdle();
 		}
 	}
 
 	private async runCall(model: Model<any>, context: any, options: SimpleStreamOptions | undefined, stream: AssistantMessageEventStream, env: SessionEnv): Promise<void> {
 		if (this.sentUnreadable) throw new Error(`${SENT_UNREADABLE} (${this.sentFile()})`);
 		this.call = { model, options };
+		this.notify = env.notify;
 		const messages: any[] = context.messages.filter((message: any) => message.role !== "system");
+		const isWake = (message: any) => env.wakeMarker !== undefined && message?.role === "user" && textOf(message.content) === env.wakeMarker;
+		const guide = composeGuide(getCurrentSystemMessage(context.messages));
+		const tools = exportTools(getCurrentTools(context.messages));
+		const setupKey = hash(JSON.stringify([guide, tools, env.cwd]));
 
 		// pi's results for this turn's tool calls: hand them to `agy` and go on streaming.
 		// A parked turn goes on too: on a wake, or with a new message, which joins it as a
@@ -195,11 +206,13 @@ export class Conversation {
 			while (last >= 0 && messages[last].role === "user") last--;
 			const results: any[] = [];
 			for (let i = last; i >= 0 && messages[i].role === "toolResult"; i--) results.unshift(messages[i]);
-			const joins = turn.parked && results.length === 0;
+			// Only the branch that ends with the parked message joins it.
+			const link = findLink(messages);
+			const joins = turn.parked && results.length === 0 && link.seenThrough === last && link.token === turn.lastToken && link.conversationId === this.live?.conversationId && this.live?.setupKey === setupKey && env.mirror !== false;
 			// Only the model the turn started on continues it.
 			if ((joins || (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId)))) && this.turnModel === `${model.provider}/${model.id}`) {
 				const toolResults = results.map((result) => result.toolCallId);
-				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)) && !this.isWake(message));
+				const steers = messages.slice(last + 1).filter((message) => !this.sent.has(sentKey(message)) && !isWake(message));
 				// A parked turn with nothing new (a late wake message): nothing to show.
 				if (joins && steers.length === 0 && !turn.waking) return this.answerEmpty(model, stream);
 				let blocks = steers.flatMap(userBlocks);
@@ -212,6 +225,13 @@ export class Conversation {
 					turn.abort();
 					throw error;
 				}
+				// The hook can take time: the turn may be over, or pi may have stopped it.
+				if (options?.signal?.aborted) {
+					turn.abort();
+					throw new DOMException("Operation aborted", "AbortError");
+				}
+				if (steers.length > 0 && (turn.over || (joins && !turn.nativeActive))) throw new Error(STEER_NOT_SENT);
+				if (joins) turn.resume();
 				// A steer is a new prompt: it goes out only on the chosen model.
 				const live = this.live;
 				if (steers.length > 0 && !turn.over && (!live || !live.acp.alive || live.reported !== live.model)) {
@@ -223,7 +243,6 @@ export class Conversation {
 					turn.abort();
 					throw new Error(NOT_RECORDED);
 				}
-				if (joins) turn.resume();
 				if (blocks.length > 0) turn.send(blocks);
 				for (const result of results) turn.deliver(result.toolCallId, toolResultOf(result));
 				turn.attach(stream, model, options?.signal);
@@ -247,7 +266,7 @@ export class Conversation {
 		// as history with an unknown result, never as a new instruction.
 		let tail = messages.length;
 		while (tail > 0 && messages[tail - 1].role === "user") tail--;
-		const trailing = messages.slice(tail).filter((message) => !this.isWake(message));
+		const trailing = messages.slice(tail).filter((message) => !isWake(message));
 		const active = trailing.filter((message) => !this.sent.has(sentKey(message)));
 		// A wake that came after its turn ended: nothing is left to show.
 		if (trailing.length === 0 && tail < messages.length) return this.answerEmpty(model, stream);
@@ -259,10 +278,6 @@ export class Conversation {
 		const uncertain = new Set(messages.filter((message) => message.role === "user" && !active.includes(message) && (this.open.has(sentKey(message)) || trailing.includes(message))));
 		if (env.mirror === false) throw new Error(NO_MIRROR);
 
-		const systemMessage = getCurrentSystemMessage(context.messages);
-		const guide = composeGuide(systemMessage);
-		const tools = exportTools(getCurrentTools(context.messages));
-		const setupKey = hash(JSON.stringify([guide, tools, env.cwd]));
 		// `agy` keeps a conversation's earlier appended guide after a resume, so changed
 		// instructions or a changed folder need a new conversation. Tools are replaced on
 		// resume, so a tool change alone does not.
@@ -299,7 +314,7 @@ export class Conversation {
 			known = opened.resumed && link.conversationId === live.conversationId;
 			thinking = await this.configure(live, model, options);
 			const news = known ? messages.slice(link.seenThrough + 1) : messages;
-			const history = news.filter((message) => !active.includes(message));
+			const history = news.filter((message) => !active.includes(message) && !isWake(message));
 			blocks = promptBlocks(history, active, !known, uncertain);
 			// Extensions see the request, as with any provider, and may replace its prompt.
 			const replaced: any = await options?.onPayload?.({ sessionId: live.conversationId, prompt: blocks }, model);
@@ -360,10 +375,6 @@ export class Conversation {
 
 	private busy(): boolean {
 		return this.calls > 0 || (this.turn !== undefined && !this.turn.over);
-	}
-
-	private isWake(message: any): boolean {
-		return message?.role === "user" && this.wakes.has(textOf(message.content));
 	}
 
 	private answerEmpty(model: Model<any>, stream: AssistantMessageEventStream): void {
@@ -468,9 +479,11 @@ export class Conversation {
 			relayMs: this.settings.relayMs,
 			quietMs: this.settings.quietMs,
 			log: this.settings.log,
-			wake: (text) => {
-				this.wakes.add(text);
-				this.settings.wake?.(text);
+			wake: (text) => this.settings.wake?.(text),
+			settled: () => this.updates === 0,
+			notify: (text) => {
+				this.settings.log(text);
+				this.notify?.(text, "warning");
 			},
 			// The answer counts only after the notifications that came before it.
 			prompt: (blocks) =>
@@ -563,7 +576,16 @@ export class Conversation {
 		const acp = new AcpConnection(program, [...programArgs, "acp", "--gemini-dir", this.settings.geminiDir], cwd, agyEnv(), (method, params) =>
 			this.inOrder(() => this.answerRequest(method, params)),
 		);
-		acp.onNotification = (method, params) => void this.inOrder(() => this.onNotification(acp, method, params));
+		acp.onNotification = (method, params) => {
+			this.updates++;
+			void this.inOrder(async () => {
+				try {
+					await this.onNotification(acp, method, params);
+				} finally {
+					this.updates--;
+				}
+			});
+		};
 		acp.onExit = () => {
 			this.settings.log(`program exited: ${acp.stoppedText()}`);
 			const current = this.live;
@@ -708,7 +730,6 @@ export class Conversation {
 			return;
 		}
 		if (turn.over) return;
-		turn.touch(String(update.sessionUpdate ?? ""));
 		// pi's stream observers see the raw event before pi sees its result.
 		const call = this.call;
 		if (call?.options?.onProviderStreamEvent) {
@@ -719,6 +740,7 @@ export class Conversation {
 			}
 			if (turn.over || this.live !== live) return;
 		}
+		turn.touch(String(update.sessionUpdate ?? ""));
 		switch (update.sessionUpdate) {
 			case "agent_message_chunk":
 				if (update.content?.type === "text") turn?.text("text", update.content.text);

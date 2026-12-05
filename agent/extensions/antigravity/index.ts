@@ -14,6 +14,7 @@
 // See README.md for how resume, model switches, compaction and subagents work.
 
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { createAssistantMessageEventStream, type AssistantMessage, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -31,6 +32,8 @@ const ONE_OFF_REFUSAL =
 	"Antigravity models run only as the session's agent, so pi cannot use them to summarize or compact. Nothing was changed. Switch to a model from another provider, then compact again.";
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
+/** The custom message that starts a pi turn when `agy` works again on a parked turn. */
+const WAKE_TYPE = "antigravity-timer";
 
 function log(text: string): void {
 	if (!LOG) return;
@@ -142,7 +145,7 @@ export default function (pi: ExtensionAPI) {
 	};
 	register(savedCatalog());
 	// A parked turn whose timer fired: pi starts a turn that shows what `agy` does now.
-	settings.wake = (text) => pi.sendMessage({ customType: "antigravity-timer", content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
+	settings.wake = (text) => pi.sendMessage({ customType: WAKE_TYPE, content: text, display: true }, { triggerTurn: true, deliverAs: "followUp" });
 	settings.onCatalog = (catalog) => {
 		log(`agy offers: ${catalog.join(", ")}`);
 		register(catalog);
@@ -202,6 +205,13 @@ export default function (pi: ExtensionAPI) {
 		const last = convertToLlm(event.messages).filter((message) => message.role !== "system").at(-1);
 		if (ctx.model?.provider === PROVIDER && last) armed.set(id, last.timestamp);
 		else armed.delete(id);
+		// Conversion drops customType. Mark only the provider's copy, not the saved transcript.
+		const env = sessions.get(id);
+		const wake = (m: any) => m.role === "custom" && m.customType === WAKE_TYPE;
+		if (env && ctx.model?.provider === PROVIDER && event.messages.some(wake)) {
+			const marker = env.wakeMarker = randomUUID();
+			return { messages: event.messages.map((m) => m.role === "custom" && wake(m) ? { ...m, content: marker } : m) };
+		}
 	});
 
 	pi.on("model_select", (event, ctx) => {

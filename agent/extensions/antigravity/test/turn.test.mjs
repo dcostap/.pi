@@ -14,9 +14,14 @@ function host(overrides = {}) {
 		tips: [],
 		cancelled: 0,
 		wakes: [],
+		notices: [],
 		quietMs: 50,
 		wake(text) {
 			value.wakes.push(text);
+		},
+		settled: () => true,
+		notify(text) {
+			value.notices.push(text);
 		},
 		log: () => {},
 		prompt(blocks) {
@@ -206,7 +211,7 @@ const tests = {
 		await first.done;
 		const call = first.final().message.content.find((part) => part.type === "toolCall");
 		const action = await turn.waitAction(call.id, undefined);
-		assert.equal(action.output, "Timer set: 90 s. Antigravity continues when it fires.");
+		assert.equal(action.output, "Timer requested: 90 s. Antigravity continues when it fires.");
 		const second = stream();
 		turn.attach(second, MODEL, undefined);
 		turn.text("text", "ARMED");
@@ -214,13 +219,15 @@ const tests = {
 		await second.done;
 		assert.equal(second.final().message.stopReason, "stop");
 		assert.equal(turn.parked, true);
+		assert.deepEqual(h.tips, [], "the tip stays claimed while agy keeps the prompt open");
 		h.prompts[0].resolve({ stopReason: "end_turn", usage: { inputTokens: 1, outputTokens: 1 } });
 		await turn.finished;
 		assert.deepEqual(h.wakes, []);
+		assert.deepEqual(h.notices, []);
 		assert.equal(second.final().message.responseId, `agy:conv1:${h.tips.at(-1)}`);
 	},
 
-	async "a parked turn whose program stops closes quietly"() {
+	async "a parked turn whose program stops closes and says that the timer will not fire"() {
 		const h = host();
 		const turn = new Turn(h, MODEL);
 		const first = stream();
@@ -236,6 +243,18 @@ const tests = {
 		h.prompts[0].reject(new Error("Antigravity stopped."));
 		await turn.finished;
 		assert.equal(turn.over, true);
+		assert.deepEqual(h.wakes, []);
+		assert.equal(h.notices.length, 1);
+		assert.match(h.notices[0], /will not fire/);
+		assert.deepEqual(h.tips, [], "a lost program cannot confirm a resumable tip");
+	},
+
+	async "a timer failure reports its diagnostic without starting a new turn"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		turn.actionStarted({ toolCallId: "t1", name: "schedule", status: "in_progress" });
+		turn.actionUpdated({ toolCallId: "t1", status: "failed", rawOutput: "Invalid duration" });
+		assert.deepEqual(h.notices, ["Antigravity timer failed: Invalid duration"]);
 		assert.deepEqual(h.wakes, []);
 	},
 

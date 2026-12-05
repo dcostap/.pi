@@ -347,7 +347,7 @@ const tests = {
 			assert.ok(Date.now() - started < 2_800, "pi was free before the timer fired");
 			let messages = await pi.messages();
 			const row = messages.find((message) => message.role === "toolResult" && message.toolName === "agy_action");
-			assert.equal(textOf(row.content), "Timer set: 7 min. Antigravity continues when it fires.");
+			assert.equal(textOf(row.content), "Timer requested: 7 min. Antigravity continues when it fires.");
 			assert.equal(row.isError, false);
 			assert.equal(textOf(lastAssistant(messages).content), "ARMED");
 			assert.equal(lastAssistant(messages).stopReason, "stop");
@@ -386,6 +386,87 @@ const tests = {
 			assert.equal(textOf(lastAssistant(messages).content), "PONG");
 			assert.ok(readJsonl(w.agyLog).some((entry) => entry.event === "timer_fired"));
 			assert.equal(agyReceived(w, "session/cancel").length, 0);
+		});
+	},
+
+	async "a rewind while a timer waits never joins the parked turn, and the new branch starts fresh"() {
+		const arm = { match: "^arm$", steps: [{ timer: { ms: 5_000, prompt: "check" } }, { text: "ARMED" }, { context: 5000 }] };
+		const w = world("timer-rewind", [answer("A"), arm, answer("C")]);
+		await withPi(w, { envMore: { AGY_BRIDGE_QUIET_MS: "300" } }, async (pi) => {
+			await pi.prompt("A");
+			await pi.prompt("arm");
+			const entries = (await pi.command({ type: "get_entries" })).data.entries;
+			const answerA = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message.content) === "answer A");
+			await pi.prompt(`/test-goto ${answerA.id}`);
+			await pi.prompt("C");
+			assert.equal(readJsonl(w.agyLog).filter((entry) => entry.event === "steer").length, 0);
+			assert.equal(agyReceived(w, "session/cancel").length, 1, "the parked turn is stopped");
+			const c = prompts(w).at(-1);
+			assert.notEqual(c.params.sessionId, prompts(w)[0].params.sessionId);
+			assert.doesNotMatch(promptTexts(c).join("\n"), /ARMED/);
+			assert.equal(textOf(lastAssistant(await pi.messages()).content), "answer C");
+		});
+	},
+
+	async "changed instructions while a timer waits stop the old prompt"() {
+		const arm = { match: "^arm$", steps: [{ timer: { ms: 10_000 } }, { text: "ARMED" }, { context: 5000 }] };
+		const w = world("timer-setup", [arm, answer("new")]);
+		await withPi(w, { args: ["-nc", "-ns", "-np"], envMore: { AGY_BRIDGE_QUIET_MS: "300", FAKE_MARKER: "1" } }, async (pi) => {
+			await pi.prompt("arm");
+			await pi.prompt("/test-marker-off");
+			await pi.prompt("new");
+			assert.equal(agyReceived(w, "session/cancel").length, 1);
+			assert.notEqual(prompts(w)[0].params.sessionId, prompts(w).at(-1).params.sessionId);
+			assert.equal(textOf(lastAssistant(await pi.messages()).content), "answer new");
+		});
+	},
+
+	async "a wake is known by its type: the person's copy of its text goes to agy, and a handoff leaves wakes out"() {
+		const arm = { match: "^arm$", steps: [{ timer: { ms: 1_500, prompt: "check", fire: [{ text: "PONG" }, { context: 6000 }] } }, { text: "ARMED" }, { context: 5000 }] };
+		const w = world("timer-wake-type", [arm]);
+		await withPi(w, { args: ["-nc", "-ns", "-np"], envMore: { AGY_BRIDGE_QUIET_MS: "300", FAKE_MARKER: "1" } }, async (pi) => {
+			await pi.prompt("arm");
+			await pi.waitEvent((event) => event.type === "agent_settled", { from: pi.events.length, timeoutMs: 10_000 });
+			assert.equal(textOf(lastAssistant(await pi.messages()).content), "PONG");
+			await pi.prompt("Antigravity timer fired: check");
+			assert.equal(lastBlock(prompts(w).at(-1)), "Antigravity timer fired: check");
+			// Changed instructions start a new conversation with the branch's history.
+			await pi.prompt("/test-marker-off");
+			await pi.prompt("three");
+			const handoff = promptTexts(prompts(w).at(-1)).join("\n");
+			assert.match(handoff, /PONG/);
+			assert.equal(handoff.split("Antigravity timer fired: check").length - 1, 1, "only the person's own copy is in the handoff");
+		});
+	},
+
+	async "a slow stream observer does not park a turn in the middle of a step"() {
+		const arm = {
+			match: "^arm$",
+			steps: [{ timer: { ms: 4_000, prompt: "check" } }, { text: "working" }, { context: 5000 }, { native: { name: "view_file", output: "FILE" } }, { text: "ARMED" }, { context: 5000 }],
+		};
+		const w = world("timer-observer", [arm]);
+		await withPi(w, { envMore: { AGY_BRIDGE_QUIET_MS: "100", FAKE_OBSERVER: "1" } }, async (pi) => {
+			await pi.prompt("arm");
+			const messages = await pi.messages();
+			assert.ok(!messages.some((message) => message.role === "custom"), "no wake in the middle of the step");
+			assert.equal(textOf(lastAssistant(messages).content), "ARMED");
+			assert.ok(messages.some((message) => message.role === "toolResult" && textOf(message.content) === "FILE"));
+		});
+	},
+
+	async "a message whose join hook outlasts the parked turn is not sent and not recorded"() {
+		// The hook waits 3 s; the timer fires meanwhile and agy ends the prompt with no new work.
+		const arm = { match: "^arm$", steps: [{ timer: { ms: 1_500, prompt: "check" } }, { text: "ARMED" }, { context: 5000 }] };
+		const w = world("timer-hook", [arm, answer("again")]);
+		await withPi(w, { envMore: { AGY_BRIDGE_QUIET_MS: "300", FAKE_PAYLOAD: "slow" } }, async (pi) => {
+			await pi.prompt("arm");
+			await pi.prompt("hello");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /Nothing was sent/);
+			assert.ok(!prompts(w).some((entry) => promptTexts(entry).includes("hello")));
+			const sent = JSON.parse(readFileSync(join(w.root, "tips", readdirSync(join(w.root, "tips")).find((name) => name.startsWith("sent-"))), "utf8"));
+			assert.equal(sent.sent.length, 1, "only arm is recorded");
+			await pi.prompt("again");
+			assert.equal(textOf(lastAssistant(await pi.messages()).content), "answer again");
 		});
 	},
 
