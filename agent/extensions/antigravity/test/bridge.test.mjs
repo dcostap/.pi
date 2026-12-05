@@ -43,7 +43,7 @@ const tests = {
 				if (text) assert.ok(!guide.includes(text.trim().slice(0, 200)), `guide holds pi's ${name} section`);
 			}
 			assert.ok(!/inside pi/i.test(guide));
-			assert.match(guide, /<cwd>/);
+			assert.doesNotMatch(guide, /<cwd>/);
 			assert.equal(agyReceived(w, "initialize")[0].params.clientInfo.name, "pi");
 			assert.equal(agyReceived(w, "session/new").length, 1);
 			assert.deepEqual(promptTexts(prompts(w)[1]), ["two"]);
