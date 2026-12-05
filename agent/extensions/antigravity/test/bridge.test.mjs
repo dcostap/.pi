@@ -462,6 +462,28 @@ ${guide.slice(0, 300)}`);
 		});
 	},
 
+	async "unreadable agy settings stop the start: no program, no prompt, the old copy kept"() {
+		const w = world("badsettings", [answer("hi"), answer("again")]);
+		const source = join(w.root, "user-config.json");
+		const target = join(w.root, "gemini", "config", "config.json");
+		writeFileSync(source, JSON.stringify({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO", enableTerminalSandbox: false } }));
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("hi");
+		});
+		const copy = readFileSync(target, "utf8");
+		const starts = readJsonl(w.agyLog).filter((entry) => entry.event === "start").length;
+		writeFileSync(source, "{ not json");
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("again");
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /could not read your agy settings/);
+		});
+		assert.equal(readJsonl(w.agyLog).filter((entry) => entry.event === "start").length, starts, "agy started");
+		assert.deepEqual(prompts(w).map(lastBlock), ["hi"]);
+		assert.equal(readFileSync(target, "utf8"), copy);
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");

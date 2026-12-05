@@ -9,7 +9,7 @@ import { ACP_AUTH_REQUIRED, AcpConnection, AcpError } from "./acp.ts";
 import { AWAIT_TOOL, composeGuide, exportTools } from "./guide.ts";
 import { findLink, promptBlocks, textOf, userBlocks } from "./history.ts";
 import { type McpContent, type McpResult, ToolServer } from "./mcp.ts";
-import { mirrorSettings } from "./settings.ts";
+import { mirrorSettings, userConfigPath } from "./settings.ts";
 import { Turn, type TurnHost } from "./turn.ts";
 
 const OPEN_WAIT_MS = 120_000;
@@ -268,11 +268,13 @@ export class Conversation {
 		this.server.tools = tools;
 		const address = await this.server.start();
 		mkdirSync(this.settings.geminiDir, { recursive: true });
+		// An older, looser copy must not stand in for settings that cannot be read now.
 		try {
 			const changed = mirrorSettings(this.settings.geminiDir);
 			if (changed.length > 0) this.settings.log(`copied agy settings: ${changed.join(", ")}`);
 		} catch (error) {
 			this.settings.log(`could not copy agy settings: ${String(error)}`);
+			throw new Error(`Antigravity did not start: it could not read your agy settings in ${userConfigPath()} (${error instanceof Error ? error.message : String(error)}). Fix or delete that file, then send your message again.`);
 		}
 		const [program, ...programArgs] = command;
 		const acp = new AcpConnection(program, [...programArgs, "acp", "--gemini-dir", this.settings.geminiDir], cwd, agyEnv(), (method, params) => this.answerRequest(method, params));
