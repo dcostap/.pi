@@ -504,6 +504,13 @@ ${guide.slice(0, 300)}`);
 		});
 	},
 
+	async "pi offers only medium and high thinking"() {
+		const w = world("levels", []);
+		await withPi(w, {}, async (pi) => {
+			assert.deepEqual((await pi.command({ type: "get_available_thinking_levels" })).data.levels, ["medium", "high"]);
+		});
+	},
+
 	async "a model that agy offers runs as named"() {
 		const w = world("exact", [answer("hi")], { catalog: ["gemini-4-hydrogen", "gemini-5-hydrogen", "gemini-4-neon"] });
 		await withPi(w, {}, async (pi) => {

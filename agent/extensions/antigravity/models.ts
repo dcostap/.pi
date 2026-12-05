@@ -4,7 +4,8 @@
 // the newest of the same family, so a Gemini release never breaks a session.
 
 const ZERO_COST = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 };
-const THINKING = { off: null, minimal: null, low: "low", medium: "medium", high: "high", xhigh: "xhigh", max: null };
+// pi offers only medium and high thinking for Gemini.
+const THINKING = { off: null, minimal: null, low: null, medium: "medium", high: "high", xhigh: null, max: null };
 const LEVELS = ["low", "medium", "high", "xhigh"];
 
 export const FAMILIES = ["neon", "hydrogen"];

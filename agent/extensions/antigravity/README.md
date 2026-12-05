@@ -8,7 +8,7 @@ This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan 
 - A turn runs the model it names. If `agy` no longer offers that version, the turn runs the newest of the same family, so a Gemini release never breaks a session. If the newest version is not clear, or the family is gone, the turn fails before anything is sent.
 - To keep both models in your model cycle across versions, use the pattern `antigravity/*` in `enabledModels`.
 - Before each prompt, the bridge confirms that `agy` runs the exact model it chose. If a resumed conversation does not report the models on offer, the bridge uses the last list `agy` reported (`~/.pi/agent/antigravity/tips/catalog.json`). Then it runs the newest model of that saved list. A newer model that came with an `agy` update is used once a new conversation reports it. The check before the prompt shows only that `agy` accepted the chosen model, not that no newer one exists.
-- A thinking level that `agy` does not offer for the model becomes the nearest lower one.
+- pi offers only the medium and high thinking levels. If `agy` does not offer the chosen level for the model, the turn uses the nearest lower one.
 - `agy` updates itself. If it stops at start (for example because it wants an update or a new sign-in), the error tells you to run `agy` in a terminal, or `agy update`.
 - `/agy-status` shows the `agy` path and version.
 
