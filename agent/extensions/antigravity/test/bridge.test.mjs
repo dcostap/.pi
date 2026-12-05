@@ -294,13 +294,21 @@ const tests = {
 		});
 	},
 
-	async "a conversation that agy moves to a non-Gemini model stops"() {
+	async "a turn that agy moves to another model, Gemini or not, stops"() {
 		const w = world("guard", [{ match: "^go$", steps: [{ text: "x" }, { switchModel: "claude-x" }, { waitMs: 300 }, { text: "more" }] }]);
 		await withPi(w, {}, async (pi) => {
 			await pi.prompt("go");
 			const last = lastAssistant(await pi.messages());
 			assert.equal(last.stopReason, "error");
-			assert.match(last.errorMessage, /Gemini models only/);
+			assert.match(last.errorMessage, /only the Gemini model you chose/);
+		});
+		const neon = world("guard3", [{ match: "^go$", steps: [{ text: "x" }, { switchModel: "gemini-4-neon" }, { waitMs: 300 }, { text: "more" }] }]);
+		await withPi(neon, {}, async (pi) => {
+			await pi.prompt("go");
+			const last = lastAssistant(await pi.messages());
+			assert.equal(last.stopReason, "error");
+			assert.match(last.errorMessage, /from gemini-4-hydrogen to gemini-4-neon/);
+			assert.doesNotMatch(textOf(last.content), /more/);
 		});
 		const forced = world("guard2", [answer("go")], { forceModel: "claude-x" });
 		await withPi(forced, {}, async (pi) => {

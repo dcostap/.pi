@@ -8,7 +8,8 @@
 // - pi never sends its own system prompt, never replays its transcript step by step,
 //   and never uses `agy` for one-off completions such as summaries.
 // - pi never reads the sign-in and never calls Google. Gemini models only.
-// Google's terms (https://antigravity.google/terms, section 6) allow this.
+// It follows the published terms as read on 2026-12-05
+// (https://antigravity.google/terms, section 6); Google has not reviewed this extension.
 //
 // See README.md for how resume, model switches, compaction and subagents work.
 

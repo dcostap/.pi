@@ -14,17 +14,19 @@ This extension shows the Gemini models of your Google AI plan as pi models: `ant
 
 ## Rules it keeps
 
-These rules follow the Antigravity terms (section 6) and the reports of bans:
+These rules come from our reading of the [Antigravity terms](https://antigravity.google/terms) (section 6, as of 2026-12-05) and from public reports of bans. Google has not reviewed or approved this extension, so the rules lower the risk but cannot remove it.
 
 - It runs the unmodified `agy` binary. It never reads or forwards your sign-in and never calls Google.
-- It uses Gemini models only. If `agy` moves a conversation to another model, the bridge stops it.
-- It does not use `agy` for one-off requests (summaries, compaction, titles), because the terms do not allow a "raw model proxy". Set `/compaction-model` to a model from another provider.
+- It uses Gemini models only. If `agy` moves a running turn to any model other than the one you chose (another Gemini model too), the bridge stops the turn.
+- It does not use `agy` for one-off requests (summaries, compaction, titles). The terms do not allow use of the harness as a "raw model proxy" or "inference backend". Set `/compaction-model` to a model from another provider.
 - It never sends a turn twice. pi retries some failed turns on its own. The bridge refuses such a retry when the turn already reached `agy`, because the first attempt may have run.
 - It stops work that `agy` starts on its own between turns, such as the idle check-in of `agy` 1.5.22–1.5.24. It also closes `agy` after 10 minutes without a turn.
 
 ## Permissions
 
-`agy` asks before some native actions. The bridge grants a one-time permission only inside a running turn that you started, in the same conversation. pi's own `bash` and `edit` tools also run without asking, so this keeps the same trust level. The bridge never grants a persistent permission ("always allow"), and it cancels every request outside a running turn.
+`agy` asks before some native actions. The bridge grants a one-time permission only inside a running turn that you started, in the same conversation. It never grants a persistent permission ("always allow"), and it cancels every request outside a running turn.
+
+Limit: native `agy` actions (file edits, terminal commands, searches) run under `agy`'s own rules, not pi's. pi extensions that check or block pi tools (for example a `tool_call` hook that blocks some `bash` commands, or a sandbox) do not see these actions. pi shows them only as `agy_action` rows after they start. Do not use this provider where pi's tool gates must apply. pi tools that `agy` calls over MCP still go through pi's normal tool path.
 
 ## Sessions, branches and model switches
 

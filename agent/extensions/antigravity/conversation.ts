@@ -391,11 +391,12 @@ export class Conversation {
 				if (turn && typeof update.used === "number") turn.contextUsed = update.used;
 				return;
 			case "config_option_update": {
-				// Gemini only: a conversation `agy` moved to another model stops here.
+				// The turn runs on the model pi asked for, or not at all: another model spends
+				// other quota, and a non-Gemini model is not this provider's.
 				const current = currentModelOf(update.configOptions);
-				if (current && !/^gemini/i.test(current)) {
-					this.settings.log(`program moved to ${current}; stopping it`);
-					turn?.lost(`Antigravity moved the conversation to ${current}. This provider runs Gemini models only.`);
+				if (current && current !== live.model) {
+					this.settings.log(`program moved to ${current} during a turn on ${live.model}; stopping it`);
+					turn.lost(`Antigravity moved the conversation from ${live.model} to ${current}. This provider runs only the Gemini model you chose.`);
 					this.stop();
 				}
 				return;
