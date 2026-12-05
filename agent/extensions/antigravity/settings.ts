@@ -1,0 +1,39 @@
+// The bridge runs `agy` with its own data folder, so `agy` would not see the person's
+// own settings. Before each start, the bridge copies the few settings that decide how
+// `agy` acts (permissions, terminal sandbox, files outside the workspace) from the
+// person's `agy` config. Changes in the Antigravity app carry over, on any computer.
+
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
+
+const MIRRORED = ["permissionPreset", "autoExecutionPolicy", "nonWorkspaceFileAccessPolicy", "enableTerminalSandbox"];
+
+export function userConfigPath(): string {
+	return process.env.AGY_BRIDGE_USER_CONFIG ?? join(homedir(), ".gemini", "config", "config.json");
+}
+
+function readJson(path: string): any {
+	// The Antigravity app may write a UTF-8 byte order mark.
+	return JSON.parse(readFileSync(path, "utf8").replace(/^\uFEFF/, ""));
+}
+
+/** Copies the mirrored settings into `<geminiDir>/config/config.json`. Answers what changed. */
+export function mirrorSettings(geminiDir: string, source = userConfigPath()): string[] {
+	if (!existsSync(source)) return [];
+	const from = readJson(source)?.userSettings ?? {};
+	const target = join(geminiDir, "config", "config.json");
+	const config = existsSync(target) ? readJson(target) : {};
+	const settings = (config.userSettings ??= {});
+	const changed: string[] = [];
+	for (const key of MIRRORED) {
+		if (JSON.stringify(settings[key]) === JSON.stringify(from[key])) continue;
+		if (from[key] === undefined) delete settings[key];
+		else settings[key] = from[key];
+		changed.push(key);
+	}
+	if (changed.length === 0) return [];
+	mkdirSync(dirname(target), { recursive: true });
+	writeFileSync(target, `${JSON.stringify(config, null, 2)}\n`);
+	return changed;
+}

@@ -52,10 +52,13 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 - `history.ts`: links and handoff text.
 - `guide.ts`: the appended guide and the exported tools.
 - `acp.ts`, `mcp.ts`: the ACP connection and the loopback MCP server.
+- `settings.ts`: copies your `agy` settings into the bridge's data folder.
 
-Data: `~/.pi/agent/antigravity/gemini` is the `--gemini-dir` for `agy`. It keeps the bridge separate from your own `agy` setup. Your sign-in stays in the system keychain.
+Data: `~/.pi/agent/antigravity/gemini` is the `--gemini-dir` for `agy`. It keeps the bridge separate from your own `agy` setup (your MCP servers and plugins do not load). Your sign-in stays in the system keychain.
 
-Settings (environment): `AGY_BRIDGE_COMMAND` (a JSON array that replaces the `agy` command), `AGY_BRIDGE_DEBUG=1` (log to `~/.pi/agent/antigravity/bridge.log`), `AGY_BRIDGE_LOG` (log file path), `AGY_BRIDGE_RELAY_MS`, `AGY_BRIDGE_IDLE_MS`, `AGY_BRIDGE_GEMINI_DIR`, `AGY_BRIDGE_TIPS_DIR`.
+Before each start, the bridge copies four settings from your own `agy` config (`~/.gemini/config/config.json`) into that folder: `permissionPreset`, `autoExecutionPolicy`, `nonWorkspaceFileAccessPolicy` and `enableTerminalSandbox`. So `agy` in pi asks, runs commands and reads files outside the workspace as you set it in the Antigravity app, on every computer. A setting that is not in your config returns to `agy`'s default. If you have no `agy` config, `agy`'s defaults apply. `settings.ts` does this.
+
+Settings (environment): `AGY_BRIDGE_USER_CONFIG` (the `agy` config to copy settings from), `AGY_BRIDGE_COMMAND` (a JSON array that replaces the `agy` command), `AGY_BRIDGE_DEBUG=1` (log to `~/.pi/agent/antigravity/bridge.log`), `AGY_BRIDGE_LOG` (log file path), `AGY_BRIDGE_RELAY_MS`, `AGY_BRIDGE_IDLE_MS`, `AGY_BRIDGE_GEMINI_DIR`, `AGY_BRIDGE_TIPS_DIR`.
 
 ## Tests
 
@@ -64,5 +67,6 @@ The tests use a scripted fake `agy` (`test/fake-agy.mjs`) and a fake second mode
 ```sh
 node --experimental-transform-types --no-warnings test/turn.test.mjs
 node --experimental-transform-types --no-warnings test/mcp.test.mjs
+node --experimental-transform-types --no-warnings test/settings.test.mjs
 node test/bridge.test.mjs [name filter]
 ```

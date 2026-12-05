@@ -2,7 +2,7 @@
 // Run: node test/bridge.test.mjs [name filter]
 
 import assert from "node:assert/strict";
-import { chmodSync, readdirSync, writeFileSync } from "node:fs";
+import { chmodSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { agyReceived, ECHO, HYDROGEN, Pi, promptTexts, readJsonl, sleep, textOf, waitFor, world } from "./harness.mjs";
 
@@ -443,6 +443,16 @@ ${guide.slice(0, 300)}`);
 			assert.notEqual(three.params.sessionId, prompts(w)[0].params.sessionId);
 			assert.match(promptTexts(three)[0], /answer two/);
 			assert.equal(lastBlock(three), "three");
+		});
+	},
+
+	async "the person's agy settings reach the bridge's data folder before agy starts"() {
+		const w = world("usersettings", [answer("hi")]);
+		writeFileSync(join(w.root, "user-config.json"), JSON.stringify({ userSettings: { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO", fontSize: 16 } }));
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("hi");
+			const copied = JSON.parse(readFileSync(join(w.root, "gemini", "config", "config.json"), "utf8"));
+			assert.deepEqual(copied.userSettings, { permissionPreset: "AGENT_PERMISSION_PRESET_TURBO" });
 		});
 	},
 

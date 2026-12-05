@@ -43,6 +43,7 @@ export function env(paths, more = {}) {
 		AGY_BRIDGE_GEMINI_DIR: join(paths.root, "gemini"),
 		AGY_BRIDGE_TIPS_DIR: join(paths.root, "tips"),
 		AGY_BRIDGE_LOG: paths.bridgeLog,
+		AGY_BRIDGE_USER_CONFIG: join(paths.root, "user-config.json"),
 		FAKE_AGY_LOG: paths.agyLog,
 		FAKE_AGY_STATE: paths.agyState,
 		FAKE_AGY_SCRIPT: paths.script,
