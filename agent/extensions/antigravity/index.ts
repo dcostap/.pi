@@ -23,7 +23,7 @@ import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { agyEnv, Conversation, findAgy, type BridgeSettings, type SessionEnv } from "./conversation.ts";
 import { ACTION_TOOL } from "./guide.ts";
-import { PROVIDER } from "./history.ts";
+import { findLink, PROVIDER } from "./history.ts";
 import { listModels } from "./models.ts";
 
 const ROOT = join(getAgentDir(), "antigravity");
@@ -218,10 +218,17 @@ export default function (pi: ExtensionAPI) {
 		conversations.get(ctx.sessionManager.getSessionId())?.modelChanged(event.model);
 	});
 
+	pi.on("session_tree", (_event, ctx) => {
+		const turn = conversations.get(ctx.sessionManager.getSessionId())?.turn;
+		if (!turn?.parked) return;
+		const last = ctx.sessionManager.buildSessionProjection().messages.findLast((message) => message.role !== "system");
+		if (findLink([last]).token !== turn.lastToken) turn.abort();
+	});
+
 	pi.on("session_shutdown", (_event, ctx) => {
 		const id = ctx.sessionManager.getSessionId();
 		armed.delete(id);
-		conversations.get(id)?.stop();
+		conversations.get(id)?.shutdown();
 		conversations.delete(id);
 		sessions.delete(id);
 	});
@@ -234,7 +241,7 @@ export default function (pi: ExtensionAPI) {
 			const version = command
 				? await new Promise<string>((resolve) => {
 						const [program, ...args] = command;
-						execFile(program, [...args, "--version"], { env: agyEnv(), timeout: 15_000, windowsHide: true }, (error, stdout) => resolve(error ? `unknown (${error.message})` : stdout.trim()));
+						execFile(program, [...args, "--version"], { cwd: ctx.cwd, env: agyEnv(), timeout: 15_000, windowsHide: true }, (error, stdout) => resolve(error ? `unknown (${error.message})` : stdout.trim()));
 					})
 				: "not installed";
 			ctx.ui.notify(

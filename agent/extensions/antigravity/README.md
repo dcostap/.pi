@@ -28,7 +28,7 @@ This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan 
 `agy`'s `schedule` tool sets a timer that runs in the background. The model then ends its turn, and the timer wakes it later. Over ACP, `agy` keeps the prompt open until the timer fires and sends no event when the model stops.
 
 - The timer row in pi ends at once ("Timer requested: 7 min"). This confirms the request, not the result. If `agy` reports a timer failure, the bridge shows a warning in the UI.
-- When the last model step ended (`usage_update`), every other action is done and `agy` stays quiet for 1.5 s, the pi turn ends. `agy`'s prompt stays open: the turn is parked.
+- After the model emits content and ends its step (`usage_update`), the bridge waits for 1.5 s of silence. If only timers remain, the pi turn ends. The `agy` prompt stays open. A tool result alone does not count as a reply.
 - A new message on the same branch and setup goes to `agy` as a steer, so the timers stay. A rewind or setup change stops the old turn. Another pi process cannot resume the prompt while it waits.
 - When `agy` works again on its own (the timer fired), pi starts a turn with the message "Antigravity timer fired: …" and shows the work there. This message never goes to `agy`.
 - Esc during a turn cancels it in `agy`, and `agy` then deletes every timer. A model switch does the same.

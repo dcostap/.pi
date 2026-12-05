@@ -59,6 +59,42 @@ function stream() {
 }
 
 const tests = {
+	async "concurrent MCP calls share a message and keep separate results"() {
+		const turn = new Turn(host(), MODEL);
+		const first = stream();
+		turn.attach(first, MODEL);
+		const a = turn.toolCall("a", {}), b = turn.toolCall("b", {});
+		await first.done;
+		const calls = first.final().message.content;
+		assert.deepEqual(calls.map((call) => call.name), ["a", "b"]);
+		for (const call of calls.toReversed()) turn.deliver(call.id, { content: [{ type: "text", text: call.name }] });
+		assert.deepEqual((await Promise.all([a, b])).map((r) => r.content[0].text), ["a", "b"]);
+	},
+
+	async "an earlier message about 429 cannot turn a later empty failure into a quota error"() {
+		const h = host();
+		const turn = new Turn(h, MODEL);
+		const first = stream(), second = stream();
+		turn.attach(first, MODEL);
+		turn.send([]);
+		turn.text("text", "Check HTTP 429 handling.");
+		turn.actionStarted({ toolCallId: "n1", name: "read_file", status: "completed" });
+		turn.attach(second, MODEL);
+		h.prompts[0].resolve({ stopReason: "end_turn" });
+		await second.done;
+		assert.match(second.final().error.errorMessage, /without an answer/);
+	},
+
+	async "a rejected quota request has the same message as a streamed quota failure"() {
+		const h = host();
+		const turn = new Turn(h, MODEL), first = stream();
+		turn.attach(first, MODEL);
+		turn.send([]);
+		h.prompts[0].reject(new Error("RESOURCE_EXHAUSTED"));
+		await first.done;
+		assert.match(first.final().error.errorMessage, /quota exceeded/);
+	},
+
 	async "an action without a final update is released when agy ends the turn"() {
 		const h = host();
 		const turn = new Turn(h, MODEL);
@@ -237,6 +273,10 @@ const tests = {
 		await first.done;
 		const second = stream();
 		turn.attach(second, MODEL, undefined);
+		turn.touch("usage_update");
+		await new Promise((resolve) => setTimeout(resolve, h.quietMs * 2));
+		assert.equal(turn.parked, false, "the timer tool's step is not the answer");
+		turn.text("text", "armed");
 		turn.touch("usage_update");
 		await second.done;
 		turn.lost("Antigravity stopped.");

@@ -81,6 +81,7 @@ function renderOne(message: Msg, uncertain: ReadonlySet<Msg>): string {
 				else if (part.type === "toolCall") parts.push(`<tool_call name="${part.name}">${clip(JSON.stringify(part.arguments ?? {}), 800)}</tool_call>`);
 			}
 			if (message.stopReason === "aborted") parts.push("<note>This answer was stopped by the user.</note>");
+			if (message.stopReason === "error") parts.push("<note>This answer failed. Check the result before repeating any action.</note>");
 			return parts.join("\n");
 		}
 		case "toolResult":

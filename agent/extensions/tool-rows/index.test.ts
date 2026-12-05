@@ -106,6 +106,10 @@ test("Antigravity actions show as the pi tool that does the same job", () => {
 		input: { TargetFile: "C:/repo/a.ts", ReplacementChunks: [{ TargetContent: "a\n", ReplacementContent: "b\nc\n" }] } });
 	agy({ tool: "write_to_file", title: "Write c.ts", kind: "edit", input: { TargetFile: "C:/repo/c.ts", CodeContent: "x\ny\n" } });
 	agy({ tool: "grep_search", title: "Search", kind: "search", input: { Query: "TODO", SearchPath: "C:/repo" } });
+	agy({ tool: "search_web", kind: "search", input: { query: "release notes" } });
+	agy({ tool: "edit_file", kind: "edit", input: { Path: "d.ts", Target: "a", Replacement: "" } });
+	agy({ tool: "edit_file", kind: "edit", input: { Path: "e.ts", Edits: [{ Target: "a", Replacement: "b\nc" }] } });
+	agy({ tool: "write_file", kind: "edit", input: { Path: "empty.ts", Content: "" } });
 	agy({ tool: "manage_task", title: "Run manage_task", kind: "other", input: { Action: "kill", TaskId: "t-1" } });
 	expect(lines(chat)).toEqual([
 		"",
@@ -114,6 +118,9 @@ test("Antigravity actions show as the pi tool that does the same job", () => {
 		" ✓ edit a.ts +2 -1",
 		" ✓ write c.ts (2 lines)",
 		" ✓ grep TODO",
+		" ✓ search_web release notes",
+		" ✓ edit d.ts -1, e.ts +2 -1",
+		" ✓ write empty.ts (0 lines)",
 		" ✓ manage_task kill",
 	]);
 });

@@ -18,6 +18,7 @@
 // new turn (a wake) and shows the work there.
 
 import { randomBytes } from "node:crypto";
+import { AcpError } from "./acp.ts";
 import type { AssistantMessage, AssistantMessageEventStream, Model } from "@earendil-works/pi-ai";
 import { ACTION_TOOL } from "./guide.ts";
 import { linkId } from "./history.ts";
@@ -97,6 +98,20 @@ export class Turn {
 	readonly finished: Promise<void>;
 	/** Tool call ids this turn gave pi. */
 	readonly ids = new Set<string>();
+	readonly sentKeys = new Set<string>();
+
+	get resultKnown(): boolean {
+		return !this.noTip && this.outcomes.every((outcome) => outcome.settled && outcome.error === undefined);
+	}
+
+	get canDrainAnswer(): boolean {
+		return !this.nativeActive && this.queue.some((item) => item.type === "end" || item.type === "fail") && !this.queue.some((item) => item.type === "call");
+	}
+
+	noteBeforeEnd(message: string): void {
+		const i = this.queue.findIndex((item) => item.type === "end" || item.type === "fail");
+		if (i >= 0) this.queue.splice(i, 0, { type: "text", text: `\n\n${message}` });
+	}
 	readonly actions = new Map<string, Action>();
 	private readonly actionsByAcp = new Map<string, Action>();
 	private readonly pending = new Map<string, PendingCall>();
@@ -181,6 +196,7 @@ export class Turn {
 		};
 		if (this.thinkingLevel) (this.output as any).providerThinkingLevel = this.thinkingLevel;
 		this.started = false;
+		this.said = "";
 		this.open = undefined;
 		if (signal) {
 			const listener = () => this.abort();
@@ -209,7 +225,7 @@ export class Turn {
 	 */
 	private maybePark(): void {
 		this.quiet = undefined;
-		if (this.closed || this.parkedNow || !this.stepEnded || !this.stream || this.queue.length > 0) return;
+		if (this.closed || this.parkedNow || !this.stepEnded || !this.stream || !this.started || this.queue.length > 0) return;
 		if (this.outstanding === 0 || this.timers.size === 0 || this.pending.size > 0) return;
 		for (const action of this.actions.values()) if (!action.done) return;
 		// Updates that wait behind a slow stream observer are not quiet.
@@ -290,7 +306,9 @@ export class Turn {
 			this.push({ type: "end" });
 		} else {
 			const error = newest?.error;
-			this.push({ type: "fail", reason: "error", message: error instanceof Error ? error.message : String(error ?? "unknown error") });
+			const message = error instanceof Error ? error.message : String(error ?? "unknown error");
+			const quota = QUOTA_WORDS.test(message) || (error instanceof AcpError && error.code === 429);
+			this.push({ type: "fail", reason: "error", message: quota ? QUOTA : message });
 		}
 	}
 
@@ -381,7 +399,10 @@ export class Turn {
 			}, this.host.relayMs);
 			timer.unref?.();
 			this.pending.set(id, { resolve, relayed: false, timer });
-			this.push({ type: "call", id, name, args });
+			this.queue.push({ type: "call", id, name, args });
+			this.requestWake();
+			// Give sibling MCP requests in this I/O cycle a chance to join the same Pi message.
+			setImmediate(() => this.pump());
 		});
 	}
 
@@ -389,6 +410,7 @@ export class Turn {
 	deliver(id: string, result: McpResult): void {
 		const pending = this.pending.get(id);
 		if (!pending) return;
+		this.stepEnded = false;
 		this.pending.delete(id);
 		clearTimeout(pending.timer);
 		if (!pending.relayed) return pending.resolve(result);
@@ -453,10 +475,10 @@ export class Turn {
 	/** The program stopped while the turn ran. */
 	lost(reason: string): void {
 		if (this.closed) return;
+		this.noTip = true;
 		// Parked: pi already shows the whole turn, but the timers are gone with the program.
 		if (this.parkedNow && !this.wakingNow) return this.closeParked(`${reason} A timer waited; it will not fire.`);
 		const message = `${reason} The turn ended early. Some of its actions may have run, so check the result. Nothing was sent again.`;
-		this.noTip = true;
 		this.queue = this.queue.filter((item) => item.type === "text" || item.type === "thinking");
 		this.releaseActions("Antigravity stopped before this action finished. It may or may not have run.");
 		this.push({ type: "fail", reason: "error", message });
@@ -489,6 +511,11 @@ export class Turn {
 					break;
 				case "call":
 					this.emitCall(item.id, item.name, item.args);
+					while (item.name !== ACTION_TOOL && this.queue[0]?.type === "call" && this.queue[0].name !== ACTION_TOOL) {
+						const sibling = this.queue.shift()! as Extract<Item, { type: "call" }>;
+						this.emitCall(sibling.id, sibling.name, sibling.args);
+					}
+					this.finish("toolUse");
 					return;
 				case "end":
 					this.complete();
@@ -530,7 +557,6 @@ export class Turn {
 		this.ids.add(id);
 		stream.push({ type: "toolcall_start", contentIndex: index, partial: this.output });
 		stream.push({ type: "toolcall_end", contentIndex: index, toolCall: call, partial: this.output });
-		this.finish("toolUse");
 	}
 
 	private complete(): void {
@@ -605,12 +631,6 @@ export class Turn {
 
 	private maybeFinished(): void {
 		if (this.closed && this.outstanding === 0) this.settleFinished();
-	}
-
-	/** Releases a turn whose program is gone, even with prompts unanswered. */
-	forceFinished(): void {
-		this.close();
-		this.settleFinished();
 	}
 
 	private start(stream = this.stream): void {

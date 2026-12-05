@@ -1,7 +1,8 @@
 // One pi session's link to `agy`: one `agy acp` program and its native conversation.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { writeAtomic } from "./atomic.ts";
 import { homedir } from "node:os";
 import { delimiter, join } from "node:path";
 import { getCurrentSystemMessage, getCurrentTools, type AssistantMessageEventStream, type Model, type SimpleStreamOptions } from "@earendil-works/pi-ai";
@@ -125,13 +126,6 @@ function checkedPrompt(replaced: any): Record<string, unknown>[] {
 	return prompt;
 }
 
-/** Replaces a file in one step, so a crash leaves the old or the new content, never a part. */
-function writeAtomic(path: string, text: string): void {
-	const temp = `${path}.${process.pid}.tmp`;
-	writeFileSync(temp, text);
-	renameSync(temp, path);
-}
-
 /** Notes what `agy` reports: its options and its current model. */
 function report(live: Live, configOptions: unknown): void {
 	if (!Array.isArray(configOptions)) return;
@@ -165,6 +159,7 @@ export class Conversation {
 	private calls = 0;
 	/** The pi model (provider/id) the current turn runs for. */
 	private turnModel: string | undefined;
+	private turnReasoning: SimpleStreamOptions["reasoning"];
 	/** ACP updates that wait in the event queue. */
 	private updates = 0;
 	private notify: SessionEnv["notify"];
@@ -208,7 +203,20 @@ export class Conversation {
 			for (let i = last; i >= 0 && messages[i].role === "toolResult"; i--) results.unshift(messages[i]);
 			// Only the branch that ends with the parked message joins it.
 			const link = findLink(messages);
-			const joins = turn.parked && results.length === 0 && link.seenThrough === last && link.token === turn.lastToken && link.conversationId === this.live?.conversationId && this.live?.setupKey === setupKey && env.mirror !== false;
+			const wakeOnly = turn.waking && messages.slice(last + 1).every(isWake);
+			// A rejected steer leaves an unlinked Pi error after the parked message.
+			const failedSteer = messages[last]?.role === "assistant" && messages[last]?.stopReason === "error" && !messages[last]?.responseId;
+			const sameBranch = turn.parked && results.length === 0 && (link.seenThrough === last || failedSteer) && link.token === turn.lastToken;
+			const sameSetup = this.live?.setupKey === setupKey && this.turnReasoning === options?.reasoning;
+			const joins = sameBranch && link.conversationId === this.live?.conversationId && env.mirror !== false && (sameSetup || (wakeOnly && turn.canDrainAnswer));
+			if (sameBranch && wakeOnly && !joins) {
+				// Keep buffered text but do not execute queued calls with a different tool set.
+				turn.resume();
+				turn.lost("Antigravity stopped the timer turn because the session setup changed.");
+				this.stop();
+				turn.attach(stream, model, options?.signal);
+				return;
+			}
 			// Only the model the turn started on continues it.
 			if ((joins || (results.length > 0 && results.every((result) => turn.ids.has(result.toolCallId)))) && this.turnModel === `${model.provider}/${model.id}`) {
 				const toolResults = results.map((result) => result.toolCallId);
@@ -222,13 +230,19 @@ export class Conversation {
 					if (steers.length > 0 && replaced !== undefined) blocks = checkedPrompt(replaced);
 				} catch (error) {
 					// The turn cannot go on without these results: stop it in `agy` too.
-					turn.abort();
+					if (results.length) turn.abort();
 					throw error;
 				}
 				// The hook can take time: the turn may be over, or pi may have stopped it.
 				if (options?.signal?.aborted) {
 					turn.abort();
 					throw new DOMException("Operation aborted", "AbortError");
+				}
+				if (steers.length && joins && turn.waking && !turn.nativeActive && !turn.over) {
+					turn.resume();
+					turn.noteBeforeEnd(STEER_NOT_SENT);
+					turn.attach(stream, model, options?.signal);
+					return;
 				}
 				if (steers.length > 0 && (turn.over || (joins && !turn.nativeActive))) throw new Error(STEER_NOT_SENT);
 				if (joins) turn.resume();
@@ -244,6 +258,7 @@ export class Conversation {
 					throw new Error(NOT_RECORDED);
 				}
 				if (blocks.length > 0) turn.send(blocks);
+				for (const message of steers) turn.sentKeys.add(sentKey(message));
 				for (const result of results) turn.deliver(result.toolCallId, toolResultOf(result));
 				turn.attach(stream, model, options?.signal);
 				return;
@@ -335,6 +350,8 @@ export class Conversation {
 		}
 
 		const next = new Turn(this.turnHost(live), model);
+		for (const message of active) next.sentKeys.add(sentKey(message));
+		this.turnReasoning = options?.reasoning;
 		next.thinkingLevel = thinking;
 		this.turn = next;
 		this.turnModel = `${model.provider}/${model.id}`;
@@ -342,8 +359,8 @@ export class Conversation {
 		next.send(blocks);
 		void next.finished.then(() => {
 			// The turn ended in pi: what it sent has a known result now.
-			this.closeSent();
 			if (this.turn !== next) return;
+			if (next.resultKnown) this.closeSent(next.sentKeys);
 			this.turn = undefined;
 			this.armIdle();
 		});
@@ -366,7 +383,7 @@ export class Conversation {
 	/** Closes `agy` after a while without a turn. */
 	armIdle(): void {
 		clearTimeout(this.idle);
-		if (this.busy()) return;
+		if (!this.live || this.busy()) return;
 		this.idle = setTimeout(() => {
 			if (!this.busy()) this.stop();
 		}, this.settings.idleMs);
@@ -404,9 +421,9 @@ export class Conversation {
 		return true;
 	}
 
-	private closeSent(): void {
-		if (this.open.size === 0) return;
-		if (this.saveSent(this.sent, new Set())) this.open.clear();
+	private closeSent(keys: Set<string>): void {
+		const remaining = new Set([...this.open].filter((key) => !keys.has(key)));
+		if (this.saveSent(this.sent, remaining)) for (const key of keys) this.open.delete(key);
 	}
 
 	private saveSent(sent: Set<string>, open: Set<string>): boolean {
@@ -458,6 +475,13 @@ export class Conversation {
 	/** The native action a pi `agy_action` call mirrors, if this conversation's turn has it. */
 	ownsAction(id: string): boolean {
 		return this.turn?.actions.has(id) === true;
+	}
+
+	shutdown(): void {
+		clearTimeout(this.idle);
+		this.turn?.abort();
+		this.turn = undefined;
+		this.stop();
 	}
 
 	stop(): void {
@@ -518,7 +542,7 @@ export class Conversation {
 		} catch {}
 		try {
 			mkdirSync(this.settings.tipsDir, { recursive: true });
-			writeFileSync(file, text);
+			writeAtomic(file, text);
 		} catch {}
 		this.settings.onCatalog?.(catalog);
 	}
@@ -750,7 +774,7 @@ export class Conversation {
 				return;
 			case "tool_call":
 				// pi's own tools arrive over MCP; only native actions are mirrored here.
-				if (!String(update.name ?? update.title ?? "").includes("mcp_pi_")) turn?.actionStarted(update);
+				if (!(typeof update.name === "string" ? update.name.startsWith("mcp_pi_") : /^(?:Run )?mcp_pi_/.test(String(update.title ?? "")))) turn.actionStarted(update);
 				return;
 			case "tool_call_update":
 				turn?.actionUpdated(update);

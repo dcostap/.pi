@@ -3,7 +3,8 @@
 // `agy` acts (permissions, terminal sandbox, files outside the workspace) from the
 // person's `agy` config. Changes in the Antigravity app carry over, on any computer.
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
+import { writeAtomic } from "./atomic.ts";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -57,6 +58,6 @@ function writeMirror(target: string, from: any): string[] {
 	}
 	if (changed.length === 0) return [];
 	mkdirSync(dirname(target), { recursive: true });
-	writeFileSync(target, `${JSON.stringify(config, null, 2)}\n`);
+	writeAtomic(target, `${JSON.stringify(config, null, 2)}\n`);
 	return changed;
 }

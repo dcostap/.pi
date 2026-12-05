@@ -98,14 +98,15 @@ function agyView(raw: unknown): { name: string; args: Record<string, unknown>; h
 			break;
 		case "edit": {
 			if (!path) break;
-			const content = text("CodeContent", "Content", "content");
+			const content = [input.CodeContent, input.Content, input.content].find((value) => typeof value === "string");
 			if (content !== undefined) return { name: "write", args: { path, content } };
-			const chunks = Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks as Record<string, unknown>[] : [];
-			const edits = chunks.map((chunk) => ({ oldText: chunk?.TargetContent, newText: chunk?.ReplacementContent }));
+			const chunks = Array.isArray(input.Edits) ? input.Edits : Array.isArray(input.ReplacementChunks) ? input.ReplacementChunks : typeof input.Target === "string" ? [input] : [];
+			const edits = chunks.map((chunk) => ({ oldText: chunk?.Target ?? chunk?.TargetContent, newText: chunk?.Replacement ?? chunk?.ReplacementContent }));
 			return { name: "edit", args: edits.length ? { path, edits } : { path } };
 		}
 		case "search": {
 			const pattern = text("Query", "Pattern", "query", "pattern");
+			if (tool === "search_web") return { name: tool, args: { query: pattern ?? title } };
 			if (pattern) return { name: "grep", args: { pattern } };
 			break;
 		}

@@ -153,6 +153,7 @@ const tests = {
 			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
 			assert.equal(prompts(w).filter((entry) => lastBlock(entry) === "die now").length, 1);
 			assert.equal(lastBlock(prompts(w).at(-1)), "next");
+			assert.match(promptTexts(prompts(w).at(-1)).join("\n"), /result is unknown/);
 		});
 	},
 
@@ -398,6 +399,7 @@ const tests = {
 			const entries = (await pi.command({ type: "get_entries" })).data.entries;
 			const answerA = entries.find((entry) => entry.type === "message" && entry.message.role === "assistant" && textOf(entry.message.content) === "answer A");
 			await pi.prompt(`/test-goto ${answerA.id}`);
+			await waitFor(() => agyReceived(w, "session/cancel").length === 1, 2_000, "cancel before the next prompt");
 			await pi.prompt("C");
 			assert.equal(readJsonl(w.agyLog).filter((entry) => entry.event === "steer").length, 0);
 			assert.equal(agyReceived(w, "session/cancel").length, 1, "the parked turn is stopped");
