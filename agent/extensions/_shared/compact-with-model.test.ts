@@ -195,7 +195,7 @@ function setup() {
 	};
 	const pi: any = {
 		on: (name: string, handler: any) => events.set(name, [...(events.get(name) ?? []), handler]),
-		events: { emit: () => {} },
+		events: { on: () => {}, emit: () => {} },
 		registerCommand: (name: string, definition: any) => commands.set(name, definition),
 		getSettings: () => settings,
 		setModel: () => assert.fail("Must not change the chat model"),
@@ -286,14 +286,44 @@ test("clamps thinking for a model without reasoning", async () => {
 	assert.equal(calls[0][6], "off");
 });
 
-for (const failure of ["missing model", "missing auth", "auth error", "context too small", "generation error", "abort"]) {
+test("tries the selected model even when its configured context is too small", async () => {
+	const { state } = setup();
+	state.chosen.contextWindow = 100;
+	await state.command();
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0][1], state.chosen);
+	assert.equal(state.chosen.contextWindow, 100);
+	assert.ok(state.notices.some((notice) => notice.includes("Compacted with test/chosen")));
+});
+
+test("reports provider context rejection without falling back", async () => {
+	const { state } = setup();
+	state.setGlobal();
+	state.chosen.contextWindow = 100;
+	generationError = new Error("Provider context limit exceeded");
+	await state.command();
+	assert.equal(calls.length, 1);
+	assert.equal(calls[0][1], state.chosen);
+	assert.deepEqual(state.defaultCalls, []);
+	assert.ok(state.notices.some((notice) => notice.includes("failed: Provider context limit exceeded")));
+});
+
+test("still checks the configured context for automatic compaction", async () => {
+	const { state } = setup();
+	state.setGlobal();
+	state.global.contextWindow = 100;
+	assert.equal(await state.emit("session_before_compact", state.event("threshold")), undefined);
+	assert.equal(calls.length, 0);
+	assert.ok(state.notices.some((notice) => notice.includes("may not fit this compaction")));
+});
+
+for (const failure of ["missing model", "missing auth", "auth error", "generation error", "abort"]) {
 	test(`${failure} cancels without using the chat or global model`, async () => {
 		const { state } = setup();
 		state.setGlobal();
 		if (failure === "missing model") state.find = () => undefined;
 		if (failure === "missing auth") state.auth = { ok: false, error: "No key" };
 		if (failure === "auth error") state.authError = new Error("Auth failed");
-		if (failure === "context too small") state.chosen.contextWindow = 100;
 		if (failure === "generation error") generationError = new Error("Provider failed");
 		if (failure === "abort") {
 			generationError = new Error("Aborted");

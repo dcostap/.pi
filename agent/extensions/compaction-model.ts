@@ -2,7 +2,7 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { registerAutocompact } from "./_shared/autocompact.ts";
-import type { ExtensionAPI, Theme } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-coding-agent";
 import type { ThinkingLevel } from "@earendil-works/pi-agent-core";
 import { clampThinkingLevel } from "@earendil-works/pi-ai/compat";
 import {
@@ -435,6 +435,64 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 	const blockAutomaticCompaction = registerAutocompact(pi);
 	let commandActive = false;
 	let oneShot: CompactionRequest | undefined;
+	let session: ExtensionContext | undefined;
+
+	// Compacts once with `model`, without a change to the chat model. Returns an error text, or undefined.
+	async function compactWith(ctx: ExtensionContext, model: any, instructions?: string): Promise<string | undefined> {
+		if (commandActive || !ctx.isIdle()) return "Wait for the current operation to finish before compacting.";
+		commandActive = true;
+		const selected = `${model.provider}/${model.id}`;
+		try {
+			const settings = pi.getSettings();
+			const scoped = ctx.scopedModels.find(
+				(item) => item.model.provider === model.provider && item.model.id === model.id,
+			);
+			const thinkingLevel = clampThinkingLevel(
+				model,
+				scoped?.thinkingLevel ?? settings.modelThinkingLevels?.[selected] ?? settings.defaultThinkingLevel ?? "medium",
+			) as ThinkingLevel;
+			const request: CompactionRequest = { provider: model.provider, model: model.id, thinkingLevel };
+			oneShot = request;
+			const error = await new Promise<Error | undefined>((resolve) => {
+				ctx.compact({
+					customInstructions: instructions?.trim() || undefined,
+					onComplete: () => resolve(undefined),
+					onError: resolve,
+				});
+			});
+			if (error) return `Compaction with ${selected} failed: ${request.error ?? error.message}`;
+			ctx.ui.notify(`Compacted with ${selected}. Chat model unchanged.`, "info");
+			return undefined;
+		} catch (error) {
+			return `Compaction failed: ${error instanceof Error ? error.message : String(error)}`;
+		} finally {
+			oneShot = undefined;
+			commandActive = false;
+		}
+	}
+
+	pi.on("session_start", (_event, ctx) => {
+		session = ctx;
+	});
+	pi.on("session_shutdown", () => {
+		session = undefined;
+	});
+	// Anvil's phone app asks for a compaction with a chosen model on Pi's event bus. A probe only asks whether an
+	// extension listens. A Pi without this extension does not show the option.
+	pi.events.on("compaction:with-model", (request: any) => {
+		const ctx = session;
+		if (!ctx) return;
+		request.accepted = true;
+		if (request.probe) return;
+		const model = ctx.modelRegistry.find(request.provider, request.model);
+		const run = model
+			? compactWith(ctx, model, request.instructions)
+			: Promise.resolve(`Compaction model not found: ${request.provider}/${request.model}`);
+		void run.then((error) => {
+			if (error) ctx.ui.notify(error, "error");
+			request.done?.(error ? new Error(error) : undefined);
+		});
+	});
 
 	pi.registerCommand("compact-with-model", {
 		description: "Pick a model for one compaction without changing the chat model; optional summary instructions",
@@ -449,6 +507,7 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 			}
 
 			commandActive = true;
+			let model;
 			try {
 				const models = ctx.scopedModels.length > 0
 					? ctx.scopedModels.map((item) => item.model)
@@ -457,7 +516,6 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 					ctx.ui.notify("No models are available. Use /login to add a provider.", "warning");
 					return;
 				}
-				let model;
 				if (ctx.mode === "tui") {
 					const selection = await ctx.ui.custom<CompactionModelSelection | undefined>(
 						(tui, theme, _keybindings, done) => new CompactionModelSelector(
@@ -472,40 +530,12 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 					if (selected === undefined) return;
 					model = models[labels.indexOf(selected)];
 				}
-				if (!model) return;
-				if (!ctx.isIdle()) {
-					ctx.ui.notify("The session is busy. Run /compact-with-model again when it is idle.", "warning");
-					return;
-				}
-				const selected = `${model.provider}/${model.id}`;
-				const settings = pi.getSettings();
-				const scoped = ctx.scopedModels.find(
-					(item) => item.model.provider === model.provider && item.model.id === model.id,
-				);
-				const thinkingLevel = clampThinkingLevel(
-					model,
-					scoped?.thinkingLevel ?? settings.modelThinkingLevels?.[selected] ?? settings.defaultThinkingLevel ?? "medium",
-				) as ThinkingLevel;
-				const request: CompactionRequest = { provider: model.provider, model: model.id, thinkingLevel };
-				oneShot = request;
-				const error = await new Promise<Error | undefined>((resolve) => {
-					ctx.compact({
-						customInstructions: args.trim() || undefined,
-						onComplete: () => resolve(undefined),
-						onError: resolve,
-					});
-				});
-				if (error) {
-					ctx.ui.notify(`Compaction with ${selected} failed: ${request.error ?? error.message}`, "error");
-				} else {
-					ctx.ui.notify(`Compacted with ${selected}. Chat model unchanged.`, "info");
-				}
-			} catch (error) {
-				ctx.ui.notify(`Compaction failed: ${error instanceof Error ? error.message : String(error)}`, "error");
 			} finally {
-				oneShot = undefined;
 				commandActive = false;
 			}
+			if (!model) return;
+			const error = await compactWith(ctx, model, args);
+			if (error) ctx.ui.notify(error, "error");
 		},
 	});
 
@@ -545,9 +575,10 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 				return fail(`authentication is unavailable${auth?.error ? `: ${auth.error}` : ""}`);
 			}
 
-			const fit = checkModelFits(event.preparation, model);
-			if (!fit.ok) {
-				return fail(fit.message);
+			// Let the provider enforce its limit for a one-time model selection.
+			if (!request) {
+				const fit = checkModelFits(event.preparation, model);
+				if (!fit.ok) return fail(fit.message);
 			}
 
 			const thinkingLevel = request?.thinkingLevel ?? "off";
