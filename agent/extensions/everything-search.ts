@@ -283,7 +283,8 @@ function quoteEverything(text: string): string {
 }
 
 function normalizePathForScope(path: string): string {
-	return path.replace(/^@/, "").replace(/[\\/]+$/, "");
+	// Everything can leave "/" unconverted (convert_forward_slash_to_backslash=0). Then C:/x matches nothing.
+	return path.replace(/^@/, "").replace(/[\\/]+$/, "").replace(/\//g, "\\");
 }
 
 function normalizeSearchInput(params: EverythingSearchInput): PreparedEverythingSearch {
