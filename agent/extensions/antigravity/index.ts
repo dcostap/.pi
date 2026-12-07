@@ -25,6 +25,7 @@ import { agyEnv, Conversation, findAgy, type BridgeSettings, type SessionEnv } f
 import { ACTION_TOOL } from "./guide.ts";
 import { findLink, PROVIDER } from "./history.ts";
 import { listModels } from "./models.ts";
+import { registerSteps, stepsOf, stepsSummary } from "./steps.ts";
 
 const ROOT = join(getAgentDir(), "antigravity");
 const LOG = process.env.AGY_BRIDGE_LOG ?? (process.env.AGY_BRIDGE_DEBUG ? join(ROOT, "bridge.log") : undefined);
@@ -185,10 +186,13 @@ export default function (pi: ExtensionAPI) {
 			throw new Error("Antigravity ran this action in a turn that is over. Its result is not available here.");
 		},
 		renderCall(args: any, theme: any) {
-			const title = String(args?.title ?? args?.tool ?? "action");
+			const steps = args?.tool === "update_steps" ? stepsOf(args.input) : undefined;
+			const title = steps ? `steps ${stepsSummary(steps)}` : String(args?.title ?? args?.tool ?? "action");
 			return new Text(`${theme.fg("toolTitle", theme.bold("agy "))}${theme.fg("muted", title)}`, 0, 0);
 		},
 	} as any);
+
+	registerSteps(pi);
 
 	// The provider needs each session's directory; pi gives it to hooks only.
 	pi.on("context", (_event, ctx) => {

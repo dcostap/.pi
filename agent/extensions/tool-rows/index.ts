@@ -2,6 +2,7 @@ import { isAbsolute, relative } from "node:path";
 import { AssistantMessageComponent, ToolExecutionComponent, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createSpinnerTicker, spinnerFrame } from "../_shared/spinner.ts";
+import { stepsOf, stepsSummary } from "../antigravity/steps.ts";
 import { formatDuration, type ProcessView } from "../background-processes/formatting.ts";
 import { commandLines, programSpans } from "./shell.ts";
 
@@ -90,6 +91,8 @@ function agyView(raw: unknown): { name: string; args: Record<string, unknown>; h
 	const path = (Array.isArray(args.paths) && typeof args.paths[0] === "string" ? args.paths[0] : undefined)
 		?? text("Path", "AbsolutePath", "TargetFile", "FilePath", "DirectoryPath", "path", "file_path");
 	if (tool === "manage_task" && /^status$/i.test(text("Action") ?? "")) return { name: tool, args: { title: "status" }, hidden: true };
+	const steps = tool === "update_steps" ? stepsOf(input) : undefined;
+	if (steps) return { name: "steps", args: { title: stepsSummary(steps) } };
 	switch (args.kind) {
 		case "execute":
 			return { name: AGY_SHELL, args: { command: text("CommandLine", "Command", "command") ?? title } };

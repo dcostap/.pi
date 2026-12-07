@@ -23,6 +23,14 @@ This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan 
 - A quota error from Google (`RESOURCE_EXHAUSTED`, code 429) shows as a clear "quota exceeded" error. pi does not retry it.
 - A pi tool call that runs longer than 150 s answers "still running" with a call id. `agy` then calls `await_result`, because `agy` stops waiting on an MCP call after 180 s.
 
+## Steps
+
+Gemini keeps a checklist with `agy`'s native `update_steps` tool. Each call sends the full list again, with each step `pending`, `in_progress` or `done`.
+
+- A widget above the editor shows the newest list of the branch until every step is done. A rewind or a resume shows the list of that branch.
+- With the `tool-rows` extension, each call shows as one `steps` row with the progress and the current step, for example `steps 2/6 Split hot and cold stage Entry fields`.
+- The bridge sends the progress as a `todo:status` event. So the parent of a Gemini subagent sees its current step, as with the `todo` extension.
+
 ## Timers
 
 `agy`'s `schedule` tool sets a timer that runs in the background. The model then ends its turn, and the timer wakes it later. Over ACP, `agy` keeps the prompt open until the timer fires and sends no event when the model stops.
@@ -79,6 +87,7 @@ The guide holds only sections that pi did not write itself. pi's own sections (`
 - `acp.ts`, `mcp.ts`: the ACP connection and the loopback MCP server.
 - `settings.ts`: copies your `agy` settings into the bridge's data folder.
 - `models.ts`: the two pi models and the choice of the newest Gemini version.
+- `steps.ts`: the step list widget.
 
 Data: `~/.pi/agent/antigravity/gemini` is the `--gemini-dir` for `agy`. It keeps the bridge separate from your own `agy` setup (your MCP servers and plugins do not load). Your sign-in stays in the system keychain.
 
@@ -96,5 +105,6 @@ node --experimental-transform-types --no-warnings test/turn.test.mjs
 node --experimental-transform-types --no-warnings test/mcp.test.mjs
 node --experimental-transform-types --no-warnings test/settings.test.mjs
 node --experimental-transform-types --no-warnings test/models.test.mjs
+node --experimental-transform-types --no-warnings test/steps.test.mjs
 node test/bridge.test.mjs [name filter]
 ```

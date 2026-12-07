@@ -125,6 +125,24 @@ test("Antigravity actions show as the pi tool that does the same job", () => {
 	]);
 });
 
+test("an Antigravity step list shows its progress and current step", () => {
+	const { chat, tui } = setup();
+	const steps = (input: object) => tool(chat, tui, "agy_action", { tool: "update_steps", title: "Run update_steps", kind: "other", input }, ok);
+	steps({ steps: [{ status: "done", title: "Read code" }, { status: "in_progress", title: "Split\nfields" }, { status: "pending", title: "Test" }] });
+	tool(chat, tui, "read", { path: "C:/repo/a.ts" }, ok);
+	steps({ steps: [{ status: "done", title: "Read code" }, { status: "done", title: "Split fields" }, { status: "pending", title: "Test" }] });
+	tool(chat, tui, "read", { path: "C:/repo/a.ts" }, ok);
+	steps({ steps: [{ status: "done", title: "Read code" }] });
+	expect(lines(chat)).toEqual([
+		"",
+		" ✓ steps 1/3 Split fields",
+		" ✓ read a.ts",
+		" ✓ steps 2/3 Test",
+		" ✓ read a.ts",
+		" ✓ steps 1/1 done",
+	]);
+});
+
 test("a failed Antigravity status check shows", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "agy_action", { tool: "manage_task", title: "Run manage_task", kind: "other", input: { Action: "status" } }, { isError: true });
