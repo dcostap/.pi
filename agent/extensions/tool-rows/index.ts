@@ -95,7 +95,7 @@ function agyView(raw: unknown): { name: string; args: Record<string, unknown>; h
 	if (steps) return { name: "steps", args: { title: stepsSummary(steps) } };
 	switch (args.kind) {
 		case "execute":
-			return { name: AGY_SHELL, args: { command: text("CommandLine", "Command", "command") ?? title } };
+			return { name: AGY_SHELL, args: { command: text("CommandLine", "Command", "command") ?? title, summary: text("toolSummary") } };
 		case "read":
 			if (path) return { name: "read", args: { path } };
 			break;
@@ -330,7 +330,10 @@ class Header implements Component {
 		const muted = (text: string) => text && theme.fg("muted", text);
 		let texts: string[];
 		if (SHELLS.has(name)) {
-			texts = bashLines(row.calls[0]!).map(({ text, programs }) => {
+			// Antigravity says what each command is for. That line comes first, over the command.
+			const purpose = (calls[0]!.args as { summary?: unknown } | undefined)?.summary;
+			texts = typeof purpose === "string" && oneLine(purpose) ? [theme.fg("toolOutput", oneLine(purpose))] : [];
+			texts.push(...bashLines(row.calls[0]!).map(({ text, programs }) => {
 				let styled = "";
 				let from = 0;
 				for (const [start, end] of programs) {
@@ -338,7 +341,7 @@ class Header implements Component {
 					from = end;
 				}
 				return styled + muted(text.slice(from));
-			});
+			}));
 		} else if (wait) {
 			texts = wait.texts;
 		} else if (name === "write") {

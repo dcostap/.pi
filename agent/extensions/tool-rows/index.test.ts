@@ -113,7 +113,8 @@ test("Antigravity actions show as the pi tool that does the same job", () => {
 	agy({ tool: "manage_task", title: "Run manage_task", kind: "other", input: { Action: "kill", TaskId: "t-1" } });
 	expect(lines(chat)).toEqual([
 		"",
-		` ✓ ${shell} Get-ChildItem C:/repo | Select-Object Name`,
+		` ✓ ${shell} List files`,
+		`${" ".repeat(shell.length + 4)}Get-ChildItem C:/repo | Select-Object Name`,
 		" ✓ read a.ts, src/b.ts",
 		" ✓ edit a.ts +2 -1",
 		" ✓ write c.ts (2 lines)",
