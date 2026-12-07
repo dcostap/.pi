@@ -302,6 +302,9 @@ function waitSummary(state: Call, theme: Theme, width: number) {
 }
 
 class Header implements Component {
+	/** The visible width of each line. The row takes the mouse only over its text. */
+	private widths: number[] = [];
+
 	constructor(private tui: Tui, private theme: Theme, private row: Row) {}
 
 	render(width: number): string[] {
@@ -350,13 +353,16 @@ class Header implements Component {
 			if (hovered === row) label = theme.underline(label);
 			return truncateToWidth(index === 0 ? `${pad}${icon} ${label}` : indent + label, width);
 		});
+		this.widths = lines.map((line) => visibleWidth(line));
 		return row.blank ? ["", ...lines] : lines;
 	}
 
 	handleMouse(event: TuiMouseEvent) {
 		const { tui, row } = this;
 		// After a press, Pi sends later events to the header until the release, also from outside its lines.
-		const hit = event.y >= (row.blank ? 1 : 0) && event.y < event.height;
+		// The terminal sends no event when the mouse leaves it. A row as wide as the terminal keeps its hover then.
+		const line = event.y - (row.blank ? 1 : 0);
+		const hit = line >= 0 && event.y < event.height && event.x < (this.widths[line] ?? 0);
 		if (event.type === "move") {
 			hoverSeen = true;
 			setHover(tui, hit ? row : undefined);

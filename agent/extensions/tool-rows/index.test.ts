@@ -353,14 +353,18 @@ test("hover underlines a row until the mouse moves elsewhere, and shutdown remov
 	const row = lines(chat).indexOf(" ✓ read a.ts");
 	const height = lines(chat).length;
 	// Like Pi's viewport: the chat gets only the moves over its lines.
-	const move = (y: number) => {
+	const move = (y: number, x = 2) => {
 		tui.dispatch = () => y < height && chat.handleMouse({
-			type: "move", button: "none", x: 2, y, screenX: 2, screenY: y, width: 60, height, shift: false, alt: false, ctrl: false,
+			type: "move", button: "none", x, y, screenX: x, screenY: y, width: 60, height, shift: false, alt: false, ctrl: false,
 		} as never);
-		tui.handleViewportInput(`\x1b[<35;3;${y + 1}M`);
+		tui.handleViewportInput(`\x1b[<35;${x + 1};${y + 1}M`);
 	};
 	move(row);
 	expect(chat.render(60)[row]).toContain("\x1b[4m");
+	// The terminal sends no event when the mouse leaves it, so hover ends at the end of the text.
+	move(row, " ✓ read a.ts".length);
+	expect(chat.render(60)[row]).not.toContain("\x1b[4m");
+	move(row);
 	move(0);
 	expect(chat.render(60)[row]).not.toContain("\x1b[4m");
 	move(row);
