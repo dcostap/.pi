@@ -3057,7 +3057,23 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 		}, adaptiveWidgetDelay());
 	};
 
+	// Anvil shows a parent that waits for its subagents as working (`anvil:agent-waiting`), so it reports no result
+	// until their results wake it. Without Anvil, nothing listens.
+	let anvilWaiting: string | null = null;
+	const publishAnvilWaiting = () => {
+		if (currentAgentId || !manager) return;
+		const active = shuttingDown ? [] : manager.list().filter((record) => record.state !== "cold");
+		const count = active.filter((record) => !record.council).length;
+		const parts = [count ? `${count} subagent${count === 1 ? "" : "s"}` : "", active.some((record) => record.council) ? "the council" : ""]
+			.filter(Boolean);
+		const waiting = parts.length ? parts.join(" and ") : !shuttingDown && manager.hasPendingManagedWork() ? "subagent results" : null;
+		if (waiting === anvilWaiting) return;
+		anvilWaiting = waiting;
+		pi.events.emit("anvil:agent-waiting", { source: "subagents", waiting });
+	};
+
 	const publishPendingWork = () => {
+		publishAnvilWaiting();
 		if (!currentAgentId || !latestCtx || !manager || shuttingDown) return;
 		const pendingWork = manager.hasPendingManagedWork() || [...externalManagedWork.values()].some(Boolean);
 		childShouldRemainWarm = pendingWork;
@@ -3798,6 +3814,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", async () => {
 		shuttingDown = true;
+		publishAnvilWaiting();
 		waitInterrupts.abortAll();
 		const runningBridge = bridge;
 		bridge = undefined;

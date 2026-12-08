@@ -16,7 +16,7 @@
  *   /move-session <targetCwd>
  */
 
-import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import {
@@ -39,6 +39,8 @@ import {
 } from "./_shared/normalize-target-cwd";
 
 const TRASH_TIMEOUT_MS = 5000;
+// Anvil's Pi extension shows Pi as working while an extension waits for work that starts the next turn.
+const ANVIL_WAITING = "anvil:agent-waiting";
 const HEADER_READ_MAX = 8192;
 const COPY_CHUNK_SIZE = 65_536;
 
@@ -246,6 +248,8 @@ export default function (pi: ExtensionAPI) {
             }
 
             agentMoveSignal = signal ?? new AbortController().signal;
+            // Anvil shows Pi as working from the end of this turn until the turn in the target starts.
+            pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: "the session move" });
             // Runs the command now. The command waits until this run ends.
             pi.sendUserMessage(`/move-session ${targetCwd}`, { expandPromptTemplates: true });
             return {
@@ -271,96 +275,104 @@ export default function (pi: ExtensionAPI) {
             }];
         },
         handler: async (args, ctx) => {
-            const moveSignal = agentMoveSignal;
-            agentMoveSignal = undefined;
-            const continueAgent = moveSignal !== undefined;
-            await ctx.waitForIdle();
-
-            if (moveSignal?.aborted) {
-                ctx.ui.notify("Session move cancelled because the agent turn was aborted", "warning");
-                return;
-            }
-
-            const rawTargetCwd = args.trim();
-            if (!rawTargetCwd) {
-                ctx.ui.notify("Usage: /move-session <targetCwd>", "error");
-                return;
-            }
-
-            let targetCwd: string;
             try {
-                targetCwd = await resolveExistingDirectory(rawTargetCwd, ctx.cwd);
-            } catch (error: any) {
-                ctx.ui.notify(error?.message ?? String(error), "error");
-                return;
-            }
-
-            const sourceSessionFile = ctx.sessionManager.getSessionFile();
-            if (!sourceSessionFile) {
-                ctx.ui.notify("No persistent session file (maybe started with --no-session)", "error");
-                return;
-            }
-
-            const branchSelectionWarning = getBranchSelectionWarning(
-                sourceSessionFile,
-                ctx.sessionManager.getLeafId() as string | null,
-                "/move-session",
-                "moving",
-            );
-            if (branchSelectionWarning) {
-                ctx.ui.notify(branchSelectionWarning, "warning");
-            }
-
-            let destSessionFile: string | undefined;
-            try {
-                // Keep the session ID: providers key their prompt cache on it. IDs are unique per directory.
-                const sessionId = ctx.sessionManager.getSessionId();
-                const id = SessionManager.findById(targetCwd, sessionId) ? undefined : sessionId;
-                destSessionFile = SessionManager.forkFrom(sourceSessionFile, targetCwd, undefined, { id }).getSessionFile();
-            } catch (error: any) {
-                ctx.ui.notify(`Failed to move session: ${error?.message ?? String(error)}`, "error");
-                return;
-            }
-            if (!destSessionFile) {
-                ctx.ui.notify("Internal error: forkFrom() produced no session file", "error");
-                return;
-            }
-
-            // We intend to move/replace the original session, so avoid leaving
-            // a parentSession pointer that may dangle after trashing the source.
-            try {
-                clearParentSession(destSessionFile);
-            } catch (error: any) {
-                ctx.ui.notify(
-                    `Warning: could not clear parent session reference: ${error?.message ?? String(error)}`,
-                    "warning"
-                );
-            }
-
-            // After a successful switch, ctx and pi belong to the old session. Do not use them.
-            // Only this switch can transfer a reply channel. Never store it in a session file.
-            const key = Symbol.for("pi.sessionMove");
-            const host = process as NodeJS.Process & { [key]?: { source: string; destination: string; state: Map<string, string> } };
-            const move = { source: sourceSessionFile, destination: destSessionFile, state: new Map<string, string>() };
-            host[key] = move;
-            try {
-                await ctx.switchSession(destSessionFile, {
-                    // Runs only after a successful switch, before the agent continues.
-                    withSession: async (next) => {
-                        delete host[key];
-                        void trashFileBestEffort(sourceSessionFile);
-                        reportTerminalDirectory(targetCwd);
-                        if (!continueAgent) return;
-                        await next.sendMessage({
-                            customType: "move-session",
-                            content: `The session moved to ${targetCwd}. Your working directory is now ${targetCwd}. Continue the task there.`,
-                            display: true,
-                        }, { triggerTurn: true });
-                    },
-                });
+                await moveSession(args, ctx);
             } finally {
-                if (host[key] === move) delete host[key];
+                pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: null });
             }
         },
     });
+
+    const moveSession = async (args: string, ctx: ExtensionCommandContext) => {
+        const moveSignal = agentMoveSignal;
+        agentMoveSignal = undefined;
+        const continueAgent = moveSignal !== undefined;
+        await ctx.waitForIdle();
+
+        if (moveSignal?.aborted) {
+            ctx.ui.notify("Session move cancelled because the agent turn was aborted", "warning");
+            return;
+        }
+
+        const rawTargetCwd = args.trim();
+        if (!rawTargetCwd) {
+            ctx.ui.notify("Usage: /move-session <targetCwd>", "error");
+            return;
+        }
+
+        let targetCwd: string;
+        try {
+            targetCwd = await resolveExistingDirectory(rawTargetCwd, ctx.cwd);
+        } catch (error: any) {
+            ctx.ui.notify(error?.message ?? String(error), "error");
+            return;
+        }
+
+        const sourceSessionFile = ctx.sessionManager.getSessionFile();
+        if (!sourceSessionFile) {
+            ctx.ui.notify("No persistent session file (maybe started with --no-session)", "error");
+            return;
+        }
+
+        const branchSelectionWarning = getBranchSelectionWarning(
+            sourceSessionFile,
+            ctx.sessionManager.getLeafId() as string | null,
+            "/move-session",
+            "moving",
+        );
+        if (branchSelectionWarning) {
+            ctx.ui.notify(branchSelectionWarning, "warning");
+        }
+
+        let destSessionFile: string | undefined;
+        try {
+            // Keep the session ID: providers key their prompt cache on it. IDs are unique per directory.
+            const sessionId = ctx.sessionManager.getSessionId();
+            const id = SessionManager.findById(targetCwd, sessionId) ? undefined : sessionId;
+            destSessionFile = SessionManager.forkFrom(sourceSessionFile, targetCwd, undefined, { id }).getSessionFile();
+        } catch (error: any) {
+            ctx.ui.notify(`Failed to move session: ${error?.message ?? String(error)}`, "error");
+            return;
+        }
+        if (!destSessionFile) {
+            ctx.ui.notify("Internal error: forkFrom() produced no session file", "error");
+            return;
+        }
+
+        // We intend to move/replace the original session, so avoid leaving
+        // a parentSession pointer that may dangle after trashing the source.
+        try {
+            clearParentSession(destSessionFile);
+        } catch (error: any) {
+            ctx.ui.notify(
+                `Warning: could not clear parent session reference: ${error?.message ?? String(error)}`,
+                "warning"
+            );
+        }
+
+        // After a successful switch, ctx and pi belong to the old session. Do not use them.
+        // Only this switch can transfer a reply channel. Never store it in a session file.
+        const key = Symbol.for("pi.sessionMove");
+        const host = process as NodeJS.Process & { [key]?: { source: string; destination: string; state: Map<string, string> } };
+        const move = { source: sourceSessionFile, destination: destSessionFile, state: new Map<string, string>() };
+        host[key] = move;
+        try {
+            await ctx.switchSession(destSessionFile, {
+                // Runs only after a successful switch, before the agent continues.
+                withSession: async (next) => {
+                    delete host[key];
+                    void trashFileBestEffort(sourceSessionFile);
+                    reportTerminalDirectory(targetCwd);
+                    if (!continueAgent) return;
+                    await next.sendMessage({
+                        customType: "move-session",
+                        content: `The session moved to ${targetCwd}. Your working directory is now ${targetCwd}. Continue the task there.`,
+                        display: true,
+                    }, { triggerTurn: true });
+                },
+            });
+        } finally {
+            if (host[key] === move) delete host[key];
+        }
+    };
 }
