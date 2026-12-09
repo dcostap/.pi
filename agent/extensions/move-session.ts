@@ -179,6 +179,14 @@ export default function (pi: ExtensionAPI) {
     let blockOtherTools = false;
     // The run's abort signal of an agent-requested move. Only those moves continue the agent afterwards.
     let agentMoveSignal: AbortSignal | undefined;
+    let waitingForMove = false;
+    const clearMoveWait = () => {
+        if (!waitingForMove) return;
+        waitingForMove = false;
+        pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: null });
+    };
+    // Release the wait while the old session can still send events.
+    pi.on("session_shutdown", clearMoveWait);
 
     pi.on("tool_call", async (event) => {
         if (blockOtherTools) {
@@ -249,6 +257,7 @@ export default function (pi: ExtensionAPI) {
 
             agentMoveSignal = signal ?? new AbortController().signal;
             // Anvil shows Pi as working from the end of this turn until the turn in the target starts.
+            waitingForMove = true;
             pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: "the session move" });
             // Runs the command now. The command waits until this run ends.
             pi.sendUserMessage(`/move-session ${targetCwd}`, { expandPromptTemplates: true });
@@ -278,7 +287,7 @@ export default function (pi: ExtensionAPI) {
             try {
                 await moveSession(args, ctx);
             } finally {
-                pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: null });
+                clearMoveWait(); // Also release the wait if the move ends without a switch.
             }
         },
     });
