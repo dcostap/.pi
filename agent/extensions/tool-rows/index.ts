@@ -7,7 +7,8 @@ import { formatDuration, type ProcessView } from "../background-processes/format
 import { commandLines, programSpans } from "./shell.ts";
 
 // Pi has no transcript grouping API. This extension replaces the render of Pi's chat container. In fullscreen
-// mode, each run of consecutive calls to the same tool shows as one summary row. A click on the row shows
+// mode, each run of consecutive calls to the same tool with the same outcome shows as one summary row. A failed call
+// does not join a row of calls that did not fail, so the row's icon is true for each call. A click on the row shows
 // Pi's standard rendering of those calls. Container.handleMouse uses the layout that render records.
 
 type Box = Pick<Container, "children" | "render" | "handleMouse"> & { childLines?: Layout };
@@ -502,7 +503,9 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 			const name = call(child).toolName;
 			// Antigravity's bookkeeping shows no row, and does not split a group. A failed one shows.
 			if ((call(child) as { hidden?: boolean }).hidden && !call(child).result?.isError) continue;
-			if (row && !SHELLS.has(name) && name !== "bash_bg_wait" && call(row.calls[0]!).toolName === name) {
+			const first = row && call(row.calls[0]!);
+			if (first && !SHELLS.has(name) && name !== "bash_bg_wait" && first.toolName === name
+				&& !first.result?.isError === !call(child).result?.isError) {
 				row.calls.push(child);
 				continue;
 			}

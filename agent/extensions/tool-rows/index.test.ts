@@ -93,6 +93,18 @@ test("groups consecutive calls to the same tool into one row", () => {
 	expect(rendered.join("\n")).not.toContain("output of");
 });
 
+test("a failed call does not join a row of calls that did not fail", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "read", { path: "a.ts" }, ok);
+	tool(chat, tui, "read", { path: "b.ts" }, { isError: true });
+	tool(chat, tui, "read", { path: "c.ts" }, { isError: true });
+	tool(chat, tui, "read", { path: "d.ts" }, ok);
+	const pending = tool(chat, tui, "read", { path: "e.ts" });
+	expect(lines(chat)).toEqual(["", " ✓ read a.ts", " ✗ read b.ts, c.ts", " · read d.ts, e.ts"]);
+	pending.updateResult({ content: [], isError: true } as never);
+	expect(lines(chat).slice(3)).toEqual([" ✓ read d.ts", " ✗ read e.ts"]);
+});
+
 test("Antigravity actions show as the pi tool that does the same job", () => {
 	const { chat, tui } = setup();
 	const agy = (args: object, result = ok) => tool(chat, tui, "agy_action", args, result);
@@ -234,7 +246,7 @@ test("edit rows show each file once with its added and removed lines", () => {
 	edit("b.ts", patch("-gone\n"));
 	edit("a.ts", patch("+more\n"));
 	edit("c.ts", undefined, true);
-	expect(lines(chat)).toEqual(["", " ✗ edit a.ts +3 -1, b.ts -1, c.ts"]);
+	expect(lines(chat)).toEqual(["", " ✓ edit a.ts +3 -1, b.ts -1", " ✗ edit c.ts"]);
 });
 
 test("edit estimates follow replacement blocks until the result supplies the diff", () => {
@@ -256,7 +268,7 @@ test("write rows count content lines while streaming without claiming a diff", (
 	write.updateArgs({ path: "a.ts", content: "one\r\n\r\nthree" });
 	write.updateResult({ content: [], isError: false } as never);
 	tool(chat, tui, "write", { path: "b.ts", content: "not written" }, { isError: true });
-	expect(lines(chat)[1]).toBe(" ✗ write a.ts (3 lines), b.ts");
+	expect(lines(chat).slice(1)).toEqual([" ✓ write a.ts (3 lines)", " ✗ write b.ts"]);
 });
 
 test("apply_patch rows show the patched files with their added and removed lines", () => {
@@ -272,7 +284,7 @@ test("apply_patch rows show the patched files with their added and removed lines
 	expect(lines(failed.chat)).toEqual(["", " ✗ apply_patch a.ts"]);
 });
 
-test("grouped patch counts follow streamed input and drop a failed call's estimate", () => {
+test("grouped patch counts follow streamed input, and a failed call leaves the row without its estimate", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "apply_patch", { input: "*** Begin Patch\n*** Add File: a.ts\n+one\n*** End Patch" }, ok);
 	const pending = tool(chat, tui, "apply_patch", {});
@@ -282,7 +294,7 @@ test("grouped patch counts follow streamed input and drop a failed call's estima
 	pending.updateArgs({ input: input + "\n+two\n*** Add File: b.ts\n+three" });
 	expect(lines(chat)[1]).toBe(" · apply_patch a.ts +2 -1, b.ts +1");
 	pending.updateResult({ content: [], isError: true } as never);
-	expect(lines(chat)[1]).toBe(" ✗ apply_patch a.ts +1, b.ts");
+	expect(lines(chat).slice(1)).toEqual([" ✓ apply_patch a.ts +1", " ✗ apply_patch a.ts, b.ts"]);
 });
 
 test("a click on a row shows the standard rendering and a second click hides it", () => {
@@ -318,7 +330,7 @@ test("closed rows show the images of their results", () => {
 
 test("rows show a spinner while a call runs and a cross after an error", () => {
 	const { chat, tui } = setup();
-	tool(chat, tui, "read", { path: "a.ts" }, ok);
+	tool(chat, tui, "read", { path: "a.ts" }, { isError: true });
 	tool(chat, tui, "read", { path: "b.ts" }, { isError: true });
 	const running = tool(chat, tui, "bash", { command: "sleep 9" });
 	// A call that has not started, or a saved call without a result, does not spin.
