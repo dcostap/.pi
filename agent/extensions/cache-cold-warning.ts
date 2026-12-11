@@ -8,7 +8,9 @@ const CHECK_INTERVAL_MS = 30_000;
 function formatIdle(ms: number): string {
 	const minutes = Math.floor(ms / 60_000);
 	if (minutes < 60) return `${minutes}m`;
-	return `${Math.floor(minutes / 60)}h ${minutes % 60}m`;
+	const hours = Math.floor(minutes / 60);
+	if (hours < 36) return `${hours}h ${minutes % 60}m`;
+	return `${Math.floor(hours / 24)}d ${hours % 24}h ${minutes % 60}m`;
 }
 
 function lastAssistantTime(ctx: ExtensionContext): number | undefined {
