@@ -60,6 +60,7 @@ interface ResetConsumeResult {
 }
 
 interface UsageData {
+  checkedAt?: number;
   session?: number;
   weekly?: number;
   resetCreditsAvailable?: number;
@@ -245,7 +246,7 @@ function readCachedUsage(providerId: ProviderKey): UsageData | null {
     }
     const maxAge = providerId === CLAUDE_BRIDGE_PROVIDER_ID ? 60 * 60 * 1000 : USAGE_CACHE_MAX_AGE_MS;
     if (!snapshot?.data || snapshot.data.error || Date.now() - snapshot.attemptedAt > maxAge) return null;
-    return refreshCountdowns(snapshot.data);
+    return refreshCountdowns({ ...snapshot.data, checkedAt: snapshot.data.checkedAt ?? snapshot.attemptedAt });
   } catch {
     return null;
   }
@@ -506,6 +507,7 @@ async function fetchCodexUsage(token: string, config: RequestConfig = {}): Promi
   }
 
   return {
+    checkedAt: Date.now(),
     session: session?.usedPercent,
     weekly: weekly?.usedPercent,
     resetCreditsAvailable,
@@ -569,6 +571,7 @@ async function fetchClaudeUsage(token: string, config: RequestConfig = {}): Prom
   const session = readClaudeWindow(result.data?.five_hour);
   const weekly = readClaudeWindow(result.data?.seven_day);
   return {
+    checkedAt: Date.now(),
     session: session?.percent,
     weekly: weekly?.percent,
     sessionResetsIn: session?.resetAfterSeconds === undefined ? undefined : formatDuration(session.resetAfterSeconds),
@@ -961,12 +964,19 @@ export default function (pi: ExtensionAPI) {
   }
 
   function updateStatus() {
+    if (sessionController.signal.aborted) return;
     const active = state.activeProvider;
     const data = state.usage;
-
+    const signedIn = hasCredentials(active);
+    // The Companion shows usage below the footer warning threshold too.
+    pi.events.emit("subscription:usage", signedIn && ctx?.model?.provider === active && data && !data.error &&
+      (data.session !== undefined || data.weekly !== undefined) ? {
+        name: providerDisplayName(active), session: data.session, weekly: data.weekly,
+        sessionResetAt: data.sessionResetAt, weeklyResetAt: data.weeklyResetAt, checkedAt: data.checkedAt,
+      } : undefined);
     if (!ctx?.hasUI) return;
 
-    if (!hasCredentials(active)) {
+    if (!signedIn) {
       ctx.ui.setStatus(STATUS_KEY, undefined);
       return;
     }
@@ -1206,6 +1216,7 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.on("session_shutdown", async (_event, _ctx) => {
+    pi.events.emit("subscription:usage", undefined);
     sessionController.abort();
     pollQueued = false;
     if (pollTimer) {
@@ -1231,6 +1242,7 @@ export default function (pi: ExtensionAPI) {
   pi.on("model_select", async (event, _ctx) => {
     ctx = _ctx;
     const changed = updateProviderFrom(event.model ?? _ctx.model);
+    if (!changed) updateStatus();
     if (changed && state.activeProvider !== CLAUDE_BRIDGE_PROVIDER_ID) await poll("model_select", true);
   });
 
@@ -1279,6 +1291,7 @@ export default function (pi: ExtensionAPI) {
         }
 
         const data = await fetchCodexUsage(auth.access);
+        if (state.activeProvider !== providerId || sessionController.signal.aborted) return;
         state.usage = data;
         state.lastPoll = Date.now();
         updateStatus();

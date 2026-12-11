@@ -18,6 +18,7 @@ test("Claude stays idle without requests; inference shares cooldown; manual refr
   const previousConfig = process.env.CLAUDE_CONFIG_DIR;
   const timers: Array<() => void> = [];
   const sessions: any[] = [];
+  const usage = mock((_name: string, _value: unknown) => {});
   let requests = 0;
   process.env.CLAUDE_CONFIG_DIR = dir;
   fs.writeFileSync(path.join(dir, ".credentials.json"), JSON.stringify({ claudeAiOauth: { accessToken: "test" } }));
@@ -43,7 +44,7 @@ test("Claude stays idle without requests; inference shares cooldown; manual refr
           },
         },
       };
-      register({ on: (name: string, handler: any) => handlers.set(name, handler),
+      register({ events: { emit: usage }, on: (name: string, handler: any) => handlers.set(name, handler),
         registerCommand: (name: string, command: any) => commands.set(name, command) } as any);
       sessions.push({ handlers, commands, ctx });
       await handlers.get("session_start")({}, ctx);
@@ -56,6 +57,7 @@ test("Claude stays idle without requests; inference shares cooldown; manual refr
     await Promise.all(sessions.map(({ handlers, ctx }) => handlers.get("turn_start")({}, ctx)));
     await Bun.sleep(50);
     expect(requests).toBe(1);
+    expect(usage).toHaveBeenCalledWith("subscription:usage", expect.objectContaining({ name: "Claude", session: 10, weekly: 20 }));
     timers.forEach((tick) => tick());
     expect(requests).toBe(1);
 
@@ -85,19 +87,22 @@ function codexFixture() {
     modelRegistry: { getProviderAuth: async () => ({ auth: { apiKey: "test-token" } }) },
     ui: { theme: { fg: (_: string, text: string) => text }, setStatus: (_: string, text?: string) => statuses.push(text) },
   };
-  register({ on: (name: string, handler: any) => handlers.set(name, handler), registerCommand() {} } as any);
-  return { handlers, statuses, ctx };
+  const usage = mock((_name: string, _value: unknown) => {});
+  register({ events: { emit: usage }, on: (name: string, handler: any) => handlers.set(name, handler), registerCommand() {} } as any);
+  return { handlers, statuses, usage, ctx };
 }
 
 test("startup shows cached usage before the background request completes", async () => {
   const originalFetch = globalThis.fetch;
-  const { handlers, statuses, ctx } = codexFixture();
+  const { handlers, statuses, usage, ctx } = codexFixture();
   const cache = path.join(dir, "openai-codex-usage-cache.json");
+  const checkedAt = Date.now() - 60_000;
+  const sessionResetAt = Date.now() + 3600000;
   fs.writeFileSync(cache, JSON.stringify({
-    attemptedAt: Date.now(),
+    attemptedAt: checkedAt,
     data: {
       identity: createHash("sha256").update("test-token").digest("hex"),
-      usage: { session: 85, weekly: 20, sessionResetAt: Date.now() + 3600000, sessionResetsIn: "old countdown" },
+      usage: { session: 85, weekly: 20, sessionResetAt, sessionResetsIn: "old countdown" },
     },
   }));
   let finish!: (response: Response) => void;
@@ -106,13 +111,18 @@ test("startup shows cached usage before the background request completes", async
     expect(handlers.get("session_start")({}, ctx)).toBeUndefined();
     expect(statuses.at(-1)).toContain("85%");
     expect(statuses.at(-1)).not.toContain("old countdown");
+    expect(usage.mock.lastCall).toEqual(["subscription:usage", { name: "Codex", session: 85, weekly: 20, sessionResetAt, checkedAt }]);
     await Bun.sleep(5);
     finish(new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 91 } }, rate_limit_reset_credits: { available_count: 0 } })));
     await Bun.sleep(20);
     expect(statuses.at(-1)).toContain("91%");
+    expect(usage.mock.lastCall).toEqual(["subscription:usage", expect.objectContaining({ name: "Codex", session: 91 })]);
     const saved = fs.readFileSync(cache, "utf8");
     expect(saved).not.toContain("test-token");
     expect(JSON.parse(saved).data.usage.session).toBe(91);
+    ctx.model.provider = "local";
+    await handlers.get("model_select")({ model: ctx.model }, ctx);
+    expect(usage.mock.lastCall).toEqual(["subscription:usage", undefined]);
   } finally {
     await handlers.get("session_shutdown")({}, ctx);
     globalThis.fetch = originalFetch;
