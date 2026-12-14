@@ -9,10 +9,6 @@ mock.module("@earendil-works/pi-coding-agent", () => ({
 	getAgentDir: () => agentDir,
 	withFileMutationQueue: (_path: string, operation: () => Promise<void>) => operation(),
 }));
-const schema = () => ({});
-mock.module("@earendil-works/pi-ai", () => ({
-	Type: { Object: schema, String: schema, Optional: schema },
-}));
 const { default: register } = await import("./index");
 let tool: any;
 register({ registerTool: (value: unknown) => { tool = value; } } as any);

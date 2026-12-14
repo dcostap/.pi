@@ -64,7 +64,7 @@ Limit: native `agy` actions (file edits, terminal commands, searches) run under 
 
 Each pi session has its own native `agy` conversation. Each Antigravity message stores `agy:<conversation>:<token>` as its `responseId`. When a turn ends, the bridge writes the token of its last message, and the identity of the instructions, as the conversation's tip. The tip files are in `~/.pi/agent/antigravity/tips/`.
 
-The guide holds only sections that pi did not write itself. pi's own sections (`preamble`, `tools`, `rules`, `docs`, `cwd`) are left out by name. A test starts a bare pi and fails if pi writes a section that is not on that list. Instructions that pi adds without a section name have no known source, so the bridge does not send them.
+The guide omits Pi's own sections (`preamble`, `tools`, `rules`, `docs`, `model`, `cwd`). A test starts a bare Pi and checks that none of its sections reach `agy`. The bridge also omits instructions without a section name because it cannot identify their source.
 
 - **Resume:** a new turn continues the native conversation only when the branch's last Antigravity message is the tip and the instructions are the same. This works across pi restarts.
 - **Changed instructions or folder:** a live check showed that `agy` keeps a conversation's earlier appended guide after a resume, next to the new one. So when the guide or the working folder changes (an extension section goes away, for example), the bridge starts a new conversation with the branch's history. The tip file stores the identity of the instructions, so this also works after a pi restart. A change of tools alone resumes, because `agy` replaces the tool list on resume.

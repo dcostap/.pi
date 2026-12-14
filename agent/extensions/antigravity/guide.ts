@@ -17,7 +17,7 @@ export const AWAIT_TOOL = "await_result";
  * `agy` gets the working folder from the ACP session, so `cwd` is not needed either.
  * test/bridge.test.mjs starts a bare pi and fails when pi writes a section not listed here.
  */
-const PI_OWN_SECTIONS = new Set(["preamble", "tools", "rules", "docs", "cwd"]);
+const PI_OWN_SECTIONS = new Set(["preamble", "tools", "rules", "docs", "model", "cwd"]);
 
 /** Tools `agy` has natively. Exporting them too would give the model two of each. */
 const NATIVE_OVERLAP = new Set(["read", "write", "edit", "apply_patch", "bash", "ls", "find", "grep", ACTION_TOOL]);

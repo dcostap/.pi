@@ -85,9 +85,11 @@ export default function compactionUi(pi: ExtensionAPI) {
 
 		const before = children.length;
 		original.call(this, { ...notice, usage: { ...notice.usage, cacheRead: 0 } });
+		// Pi adds no row when the user turns off compaction cost notices.
+		if (children.length === before) return;
 		try {
 			// The original adds a Spacer and a ThemedText; extend the ThemedText's build.
-			const text = children.length > before ? children[children.length - 1] : undefined;
+			const text = children[children.length - 1];
 			if (typeof text?.build !== "function") throw new Error("the compaction notice changed shape");
 			const build = text.build;
 			const reads = `${formatTokens(cacheRead)} cache reads`;
