@@ -1,5 +1,5 @@
 {
-  "lastChangelogVersion": "1.6.0",
+  "lastChangelogVersion": "1.10.0",
   "defaultProvider": "claude-bridge",
   "defaultModel": "claude-opus-5-5",
   "packages": [
@@ -17,7 +17,6 @@
   ],
   "steeringMode": "all",
   "theme": "light/dark",
-  "showCacheMissNotices": true,
   "treeFilterMode": "no-tools",
   "defaultProjectTrust": "always",
   "collapseChangelog": true,
@@ -40,5 +39,11 @@
   "fullscreenWheelScrollLines": 6,
   "extensionChangelogVersions": {
     "{\"source\":\"git:github.com/dcostap/pi-claude-bridge\",\"scope\":\"user\"}": "0.9.3"
+  },
+  "notices": {
+    "cacheMisses": true,
+    "cacheWarming": true,
+    "compactionCosts": true,
+    "reasoningDrops": true
   }
 }
