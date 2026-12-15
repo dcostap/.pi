@@ -1,6 +1,23 @@
 import assert from "node:assert/strict";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { saveRecording } from "./local";
 import { test } from "bun:test";
 import { registerRecording } from "./recording";
+
+test("a failed MP3 encoder leaves a playable WAV with the original samples", async () => {
+	const folder = mkdtempSync(join(tmpdir(), "audio-save-"));
+	try {
+		const path = await saveRecording(folder, join(folder, "missing-cwd"), new Float32Array([-1, 0, 1]));
+		assert.match(path, /\.wav$/);
+		const bytes = readFileSync(path);
+		assert.equal(bytes.toString("ascii", 8, 12), "WAVE");
+		assert.equal(bytes.readUInt32LE(24), 16000);
+		assert.equal(bytes.readUInt32LE(40), 6);
+		assert.deepEqual([44, 46, 48].map(i => bytes.readInt16LE(i)), [-32768, 0, 32767]);
+	} finally { rmSync(folder, { recursive: true, force: true }); }
+});
 
 function session() {
 	const events: string[] = [];

@@ -10,6 +10,8 @@ Pi saves an MP3 and adds `@"path to recording.mp3"` to the end of your draft. It
 
 ## Send audio or text
 
+If MP3 encoding fails, Pi saves a WAV file instead. Pi shows the path and leaves files over 15 MiB out of the draft. If Pi cannot open an attachment, it restores the interactive draft. A message from Companion keeps its text and marks the missing attachment as unavailable.
+
 - To send the recording, submit the draft with the attachment.
 - To send only text, put `/transcribe ` before the draft and press Enter. Pi replaces each audio attachment with editable text. Review the draft before you submit it.
 - To start with text, type `/transcribe`, press `Ctrl+Space` to record, then stop and press Enter.
@@ -32,6 +34,8 @@ When you submit an attachment, compatible models receive the recording. Other mo
 `/transcribe` runs locally. The `transcribe` tool also runs locally, but returns its transcript to the model that called it. Neither uses a remote transcription provider. If local transcription fails, Pi reports the error. Attach the file again to retry.
 
 Pi checks native input support through model metadata, Antigravity's ACP capabilities, or OpenRouter's public model catalog. The catalog request sends no recording or prompt. Pi caches the catalog for seven days.
+
+If the provider reports an unsupported audio input, retry the message. Pi uses local transcripts for later requests to that model in the session. It does not retry the request automatically. If an original file is no longer available, Pi can reuse its cached transcript.
 
 Pi saves recordings under `~/.pi/agent/audio-input/recordings/` and plain text transcripts under `~/.pi/agent/audio-input/transcripts/whisper-q4/`. Pi does not delete these files automatically. Session references contain the path and SHA-256 hash, not audio bytes. Keep the originals for native replay.
 

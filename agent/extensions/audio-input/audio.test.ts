@@ -51,9 +51,10 @@ function setup({ entries = [] as any[], offline = false, fail = false } = {}) {
 		}) as typeof fetch,
 	});
 	const ctx = (model: typeof codex) => ({
-		model, cwd: dir,
+		model, cwd: dir, hasUI: true,
 		sessionManager: { getEntries: () => entries, getBranch: () => entries },
 		ui: {
+			setStatus: () => {},
 			notify: (message: string) => notices.push(message),
 			getEditorText: () => draft,
 			setEditorText: (text: string) => { draft = text; },
@@ -71,8 +72,12 @@ function setup({ entries = [] as any[], offline = false, fail = false } = {}) {
 			assert.equal(tool.name, "transcribe");
 			return (await tool.execute("id", { path }, signal, undefined, ctx(codex))).content[0].text;
 		},
-		input: async (text = clip) => {
-			const result = await handlers.input({ text, source: "interactive" }, ctx(codex));
+		draft: () => draft,
+		error: (model: typeof codex, errorMessage: string) => handlers.message_end?.({ message: {
+			role: "assistant", provider: model.provider, model: model.id, stopReason: "error", errorMessage,
+		} }, ctx(model)),
+		input: async (text = clip, source = "interactive") => {
+			const result = await handlers.input({ text, source }, ctx(codex));
 			return result?.action === "handled" ? undefined : result?.text ?? text;
 		},
 		context: async (model: typeof codex, content: any) => {
@@ -189,6 +194,41 @@ test("missing, empty and oversized files do not start a turn", async () => {
 	writeFileSync(join(dir, "big.wav"), Buffer.alloc(16 * 1024 * 1024));
 	for (const name of ["@missing.wav", "@empty.wav", "@big.wav"]) assert.equal(await pi.input(name), undefined);
 	assert.equal(pi.fetches(), 0);
+});
+
+test("failed attachments preserve interactive drafts and do not swallow Companion messages", async () => {
+	const pi = setup();
+	const prompt = `Compare @missing.wav and @"${clip}"`;
+	assert.equal(await pi.input(prompt), undefined);
+	assert.equal(pi.draft(), prompt);
+	assert.equal(pi.entries.length, 0);
+	const sent = await pi.input(prompt, "extension");
+	assert.match(sent, /^Compare \[Audio unavailable: missing.wav\] and \[Audio: voice note.wav #/);
+	assert.equal(pi.entries.length, 1);
+});
+
+test("native replay uses a saved transcript after the Machine removes its temporary file", async () => {
+	const pi = setup();
+	const content = await pi.input();
+	await pi.context(claude, content);
+	rmSync(join(dir, clip));
+	const resumed = setup({ entries: pi.entries });
+	const payload = await resumed.request(codex, { model: codex.id, input: [{ role: "user", content }] });
+	assert.match(payload.input[0].content.at(-1).text, /Buenos días/);
+	assert.equal(resumed.requests.length, 0);
+});
+
+test("only an audio rejection changes subsequent requests to that provider and model", async () => {
+	const pi = setup();
+	const content = await pi.input();
+	const send = async (model: typeof codex) => (await pi.request(model, { model: model.id, input: [{ role: "user", content }] })).input[0].content.at(-1);
+	assert.equal((await send(codex)).type, "input_audio");
+	pi.error(codex, "Rate limit reached");
+	assert.equal((await send(codex)).type, "input_audio");
+	pi.error(codex, "Invalid value: 'input_audio'. Supported values are 'input_text' and 'input_image'.");
+	assert.equal(pi.requests.length, 0);
+	assert.match((await send(codex)).text, /Buenos días/);
+	assert.equal((await send({ ...codex, provider: "other" })).type, "input_audio");
 });
 
 test("a failed local transcriber warns once and never calls a provider", async () => {

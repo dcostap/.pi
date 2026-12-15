@@ -133,6 +133,8 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 	pi.on("session_shutdown", () => shutdown.abort());
 	const transcripts = new Map<string, string>();
 	const failed = new Set<string>();
+	const rejected = new Set<string>();
+	let nativeRequest: string | undefined;
 	let models: Promise<Set<string>> | undefined;
 
 	pi.on("session_start", (_, ctx) => {
@@ -160,10 +162,17 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 				// Prose that ends in an audio filename is not an explicit attachment.
 				if (!ref.token.startsWith("@") && !isAbsolute(ref.path) && /\s/.test(ref.path)) continue;
 				ctx.ui.notify(`Audio: ${error instanceof Error ? error.message : error}`, "error");
+				// Companion has already received a delivery receipt. Keep the text and any readable clips.
+				if (event.source === "extension") {
+					text += event.text.slice(cursor, ref.start) + `[Audio unavailable: ${basename(path)}]`;
+					cursor = ref.start + ref.token.length;
+					continue;
+				}
+				if (event.source === "interactive" && ctx.hasUI && ctx.ui.getEditorText() !== event.text) appendDraft(ctx, event.text);
 				return { action: "handled" };
 			}
 		}
-		if (!pending.length) return;
+		if (!cursor) return;
 		for (const clip of pending) {
 			failed.delete(label(clip));
 			clips.set(label(clip), clip);
@@ -185,11 +194,13 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 		return bytes;
 	}
 
+	const folder = join(options.dir, "transcripts", "whisper-q4");
+	async function cachedText(hash: string) {
+		return transcripts.get(hash) ?? await readFile(join(folder, `${hash}.txt`), "utf8").catch(() => undefined);
+	}
+
 	async function transcribe(ctx: ExtensionContext, hash: string, bytes: () => Promise<Buffer>, signal?: AbortSignal) {
-		// Do not reuse transcripts from the retired provider-based fallback.
-		const folder = join(options.dir, "transcripts", "whisper-q4");
-		const saved = join(folder, `${hash}.txt`);
-		const cached = transcripts.get(hash) ?? await readFile(saved, "utf8").catch(() => undefined);
+		const cached = await cachedText(hash);
 		if (cached) return cached;
 		const cancel = signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal;
 		if (ctx.hasUI) ctx.ui.setStatus(ENTRY, "Transcribing locally…");
@@ -198,7 +209,7 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 			transcripts.set(hash, text);
 			try {
 				await mkdir(folder, { recursive: true, mode: 0o700 });
-				await writeFile(saved, text, { mode: 0o600 });
+				await writeFile(join(folder, `${hash}.txt`), text, { mode: 0o600 });
 			} catch { /* The transcript is still available in this session. */ }
 			return text;
 		} finally {
@@ -258,8 +269,16 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 			if (!clip) continue;
 			let block: string;
 			try {
-				if (wire && (wire === "acp" ? supportsAudio : await accepts(ctx.model!, clip))) {
-					append(item, wire, audioPart(wire, clip, await readOriginal(clip)));
+				const key = `${ctx.model!.provider}/${ctx.model!.id}`;
+				if (wire && !rejected.has(key) && (wire === "acp" ? supportsAudio : await accepts(ctx.model!, clip))) {
+					try {
+						append(item, wire, audioPart(wire, clip, await readOriginal(clip)));
+						nativeRequest = key;
+					} catch (error) {
+						const cached = await cachedText(clip.hash);
+						if (!cached) throw error;
+						append(item, wire, textPart(wire, `[Transcript of ${basename(clip.path)}]\n${cached}`));
+					}
 					continue;
 				}
 				if (failed.has(marker)) {
@@ -288,11 +307,23 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 	});
 
 	pi.on("before_provider_request", async (event, ctx) => {
+		nativeRequest = undefined;
 		if (!clips.size || !ctx.model) return;
 		const wire = wireOf(ctx.model);
 		const payload = event.payload as { model?: string; supportsAudio?: boolean };
 		if (!wire || (wire !== "acp" && payload?.model !== ctx.model.id)) return;
 		for (const item of userItems(payload, wire)) await attach(ctx, item, wire, payload.supportsAudio);
 		return payload;
+	});
+
+	// Do not retry a paid turn. Change only later requests to the model that refused the audio.
+	pi.on("message_end", ({ message }, ctx) => {
+		if (message.role !== "assistant" || nativeRequest !== `${message.provider}/${message.model}`) return;
+		const key = nativeRequest;
+		nativeRequest = undefined;
+		const error = message.errorMessage ?? "";
+		if (message.stopReason !== "error" || !/audio/i.test(error) || !/invalid|unsupported|not support|not allowed|unknown|only accepts|unrecognized/i.test(error)) return;
+		rejected.add(key);
+		ctx.ui.notify("The model refused audio. Retry to use a local transcript instead.", "warning");
 	});
 }

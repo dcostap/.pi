@@ -32,6 +32,11 @@ export function registerRecording(pi: ExtensionAPI, dir: string, io = { openMicr
 			last = await io.saveRecording(dir, ctx.cwd, take.samples);
 			if (closed) return;
 			if (!take.complete) ctx.ui.notify("The microphone lost part of the recording.", "warning");
+			if (last.endsWith(".wav")) {
+				const oversized = 44 + take.samples.length * 2 > 15 * 1024 * 1024;
+				ctx.ui.notify(`MP3 encoding failed. Saved ${last}${oversized ? ". The WAV exceeds 15 MiB and was not attached." : ""}`, "warning");
+				if (oversized) return;
+			}
 			appendDraft(ctx, `@"${last}" `);
 		} catch (error) {
 			ctx.ui.notify(String(error), "error");
