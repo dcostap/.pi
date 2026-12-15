@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "bun:test";
-import videoInput from "./index";
+import videoInput, { fitRequest } from "./index";
 import { inspect, readSegment } from "./media";
 
 // Exercise Pi's actual Responses serializer and agent loop. Only the HTTP peer is fake.
@@ -158,5 +158,31 @@ test("long and high-rate reads return the entire requested interval", async () =
 			assert.equal(media.frames?.length, seconds * fps);
 			assert.ok(Math.abs(media.frames!.at(-1)!.timestamp_seconds - (seconds - 1 / fps)) < 0.001);
 		}
+	} finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("native replay keeps the latest frames and releases old media without dropping call IDs", () => {
+	// Reuse a single string to exercise the exact 512 MiB boundary without allocating it.
+	const image_url = "data:image/jpeg;base64,".padEnd(1024 * 1024, "A");
+	const other = { role: "user", content: Array(510).fill({ image_url }) };
+	const outputs = ["old", "new"].map(call_id => ({ type: "video_read_call_output", call_id, output: { frames: [{ image_url }] } }));
+	const cache = new Map<string, any>(outputs.map(item => [item.call_id, { output: item.output }]));
+	fitRequest([other, ...outputs], cache);
+	assert.match(cache.get("old").output, /omitted/i);
+	assert.equal(outputs[0].output, cache.get("old").output);
+	assert.equal(outputs[0].call_id, "old");
+	assert.equal(outputs[1].output.frames[0].image_url, image_url);
+	assert.equal(cache.get("new").output, outputs[1].output);
+});
+
+test("native soundtrack clips must contain at least 12.5 ms of audio", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-video-audio-"));
+	try {
+		execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:d=1", "-f", "lavfi", "-i", "sine=duration=1", "clip.mp4"], { cwd, windowsHide: true });
+		const clip = await inspect(cwd, "clip.mp4");
+		assert.ok(clip);
+		const audio = (end_seconds: number) => readSegment(cwd, clip, { start_seconds: 0, end_seconds, modalities: ["audio"] });
+		await assert.rejects(audio(0.01), /12.5 ms/);
+		assert.ok((await audio(0.0125)).audio);
 	} finally { rmSync(cwd, { recursive: true, force: true }); }
 });

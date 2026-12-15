@@ -11,7 +11,7 @@ type Call = { type: "video_metadata_call" | "video_read_call"; id: string; call_
 type Exchange = { provider: string; call: Call; output?: Video["metadata"] | Media | string };
 
 // OpenAI counts replayed media in each request. Keep the latest reads, not a lifetime quota.
-function fitRequest(input: any[], exchanges: Map<string, Exchange>) {
+export function fitRequest(input: any[], exchanges: Map<string, Exchange>) {
 	let bytes = inlineLimit - 1;
 	let audio = 64 * 1024 * 1024;
 	for (const item of input) {
