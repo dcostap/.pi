@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { visibleWidth, type Component } from "@earendil-works/pi-tui";
+import type { AudioChunk } from "@handy-computer/recorder";
 import { saveRecording } from "./local";
 import { test } from "bun:test";
 import { registerRecording } from "./recording";
@@ -19,15 +21,23 @@ test("a failed MP3 encoder leaves a playable WAV with the original samples", asy
 	} finally { rmSync(folder, { recursive: true, force: true }); }
 });
 
-function session() {
+function session(mode = "tui") {
 	const events: string[] = [];
+	let widget: (Component & { dispose?(): void }) | undefined;
+	let feed: ((chunk: AudioChunk) => void) | undefined;
+	let repaint = false;
 	let draft = "First";
 	let shortcut: any;
 	let shutdown: any;
 	let interrupt: any;
 	const ctx = {
+		mode,
 		cwd: "project",
 		ui: {
+			setWidget(_key: string, factory: any) {
+				widget?.dispose?.();
+				widget = factory?.({ requestRender() { repaint = true; } }, { fg: (_color: string, text: string) => text });
+			},
 			setStatus: (_key: string, value: string) => events.push(value ?? "idle"),
 			notify: (text: string) => events.push(text),
 			getEditorText: () => draft,
@@ -46,8 +56,9 @@ function session() {
 	};
 	const samples = new Float32Array([0.1]);
 	const last = registerRecording(pi as any, "state", {
-		async openMicrophone(onFailure) {
+		async openMicrophone(onFailure, onChunk) {
 			interrupt = onFailure;
+			feed = onChunk;
 			return {
 				start() { events.push("start"); },
 				async stop() { events.push("stop"); return { complete: true, samples }; },
@@ -64,11 +75,45 @@ function session() {
 	});
 	return {
 		events, last, ui: ctx.ui,
+		render: (width = 64) => widget?.render(width),
+		audio(samples: Float32Array) {
+			repaint = false;
+			feed?.({ samples, sampleRate: 16000, channels: 1 });
+			return repaint;
+		},
 		toggle: () => shortcut(ctx),
 		shutdown: () => shutdown(),
 		interrupt: () => interrupt(new Error("device lost")),
 	};
 }
+
+test("the live waveform follows the microphone, scrolls and fits the prompt", async () => {
+	const pi = session();
+	await pi.toggle();
+	try {
+		const chunk = new Float32Array(1280);
+		assert.match(pi.render()?.join(" ") ?? "", /00:00/);
+		for (let i = 0; i < 13; i++) pi.audio(chunk);
+		const quiet = pi.render()!;
+		assert.equal(quiet.length, 2);
+		assert.match(quiet.join(" "), /00:01/);
+		assert.ok(pi.audio(chunk.fill(-0.6)));
+		const loud = pi.render()!;
+		assert.notDeepEqual(loud, quiet);
+		pi.audio(chunk.fill(0));
+		assert.notDeepEqual(pi.render(), loud);
+		for (let width = 1; width <= 120; width++) {
+			for (const line of pi.render(width)!) assert.ok(visibleWidth(line) <= width);
+		}
+		assert.equal(pi.ui.getEditorText(), "First");
+	} finally { await pi.toggle(); }
+	assert.equal(pi.render(), undefined);
+	assert.equal(pi.audio(new Float32Array(1280)), false);
+	await pi.toggle();
+	assert.match(pi.render()!.join(" "), /00:00/);
+	await pi.shutdown();
+	assert.equal(pi.render(), undefined);
+});
 
 test("only the original Pi shortcut stops recording and appends to the latest draft", async () => {
 	const a = session();
@@ -79,11 +124,20 @@ test("only the original Pi shortcut stops recording and appends to the latest dr
 	await b.toggle();
 	assert.equal(a.last(), undefined);
 	assert.equal(a.ui.getEditorText(), "Edited draft");
-	assert.deepEqual(a.events.slice(-2), ["● Recording", "up"]);
+	assert.ok(a.render());
+	assert.equal(b.render(), undefined);
 	await a.toggle();
 	assert.equal(a.last(), "voice notes/test.mp3");
 	assert.equal(a.ui.getEditorText(), 'Edited draft @"voice notes/test.mp3" ');
-	assert.deepEqual(a.events, ["Opening microphone…", "start", "● Recording", "up", "Saving recording…", "stop", "close", "down", "idle"]);
+	assert.deepEqual(a.events, ["Opening microphone…", "start", "idle", "up", "Saving recording…", "stop", "close", "down", "idle"]);
+});
+
+test("outside the TUI the recorder keeps the status without a waveform", async () => {
+	const pi = session("rpc");
+	await pi.toggle();
+	assert.equal(pi.render(), undefined);
+	assert.ok(pi.events.includes("● Recording"));
+	await pi.toggle();
 });
 
 test("shutdown releases an active microphone without attaching audio to another session", async () => {
@@ -108,6 +162,7 @@ test("device failure stops capture and keeps the partial take", async () => {
 	pi.interrupt();
 	await new Promise(resolve => setImmediate(resolve));
 	assert.ok(pi.events.includes("device lost"));
+	assert.equal(pi.render(), undefined);
 	assert.equal(pi.events.at(-1), "idle");
 	assert.equal(pi.last(), "voice notes/test.mp3");
 });

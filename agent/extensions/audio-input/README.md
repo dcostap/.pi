@@ -4,7 +4,7 @@ Run `/reload` in an open Pi session after installation.
 
 ## Record
 
-Press `Ctrl+Space` in the Pi editor. A rising tone and `● Recording` indicate that Pi started recording from the default microphone. You can switch applications while you speak. Return to the same Pi session and press `Ctrl+Space` again. A falling tone indicates that recording stopped.
+Press `Ctrl+Space` in the Pi editor. A rising tone indicates that Pi started recording from the default microphone. The terminal shows the elapsed time and a live waveform above the prompt. You can switch applications while you speak. Return to the same Pi session and press `Ctrl+Space` again. A falling tone indicates that recording stopped.
 
 Pi saves an MP3 and adds `@"path to recording.mp3"` to the end of your draft. It does not submit the draft. You can edit the text, record another clip, or remove the attachment. Pi stops each recording after 30 minutes. Stop recording before you close, reload, or replace the session. Otherwise, Pi discards the unfinished recording.
 

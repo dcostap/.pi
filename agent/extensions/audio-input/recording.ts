@@ -1,10 +1,12 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { Recorder } from "@handy-computer/recorder";
+import type { AudioChunk, Recorder } from "@handy-computer/recorder";
 import { chime, saveRecording } from "./local";
+import { waveform } from "./waveform";
 
-async function openMicrophone(onFailure: (error: Error) => void) {
+async function openMicrophone(onFailure: (error: Error) => void, onChunk?: (chunk: AudioChunk) => void) {
 	const { Recorder } = await import("@handy-computer/recorder");
-	return Recorder.open({ sampleRate: 16000, channels: "mono", onFailure });
+	// Each 80 ms chunk draws one Braille cell. The recorder still collects the entire take.
+	return Recorder.open({ sampleRate: 16000, channels: "mono", framesPerChunk: 1280, onChunk, onFailure });
 }
 
 export function appendDraft(ctx: ExtensionContext, text: string) {
@@ -18,6 +20,12 @@ export function registerRecording(pi: ExtensionAPI, dir: string, io = { openMicr
 	let closed = false;
 	let limit: ReturnType<typeof setTimeout> | undefined;
 	let last: string | undefined;
+	let widgetUI: ExtensionContext["ui"] | undefined;
+
+	function clearWidget() {
+		widgetUI?.setWidget("microphone", undefined);
+		widgetUI = undefined;
+	}
 
 	async function stop(ctx: ExtensionContext) {
 		if (!mic) return;
@@ -25,6 +33,7 @@ export function registerRecording(pi: ExtensionAPI, dir: string, io = { openMicr
 		const active = mic;
 		mic = undefined;
 		busy = true;
+		clearWidget();
 		ctx.ui.setStatus("microphone", "Saving recording…");
 		try {
 			const take = await active.stop().finally(() => active.close().catch(error => ctx.ui.notify(String(error), "warning")));
@@ -54,18 +63,24 @@ export function registerRecording(pi: ExtensionAPI, dir: string, io = { openMicr
 			busy = true;
 			ctx.ui.setStatus("microphone", "Opening microphone…");
 			try {
+				const wave = ctx.mode === "tui" ? waveform() : undefined;
 				const opened = await io.openMicrophone(error => {
 					ctx.ui.notify(error.message, "error");
 					void stop(ctx);
-				});
+				}, wave?.onChunk);
 				if (closed) return await opened.close();
 				mic = opened;
 				mic.start();
-				ctx.ui.setStatus("microphone", "● Recording");
+				ctx.ui.setStatus("microphone", wave ? undefined : "● Recording");
+				if (wave) {
+					widgetUI = ctx.ui;
+					widgetUI.setWidget("microphone", wave.widget);
+				}
 				io.chime(ctx.cwd, true);
 				// 30 minutes at 64 kb/s fits the 15 MiB attachment limit.
 				limit = setTimeout(() => { void stop(ctx); }, 30 * 60_000);
 			} catch (error) {
+				clearWidget();
 				await mic?.close().catch(() => undefined);
 				mic = undefined;
 				ctx.ui.setStatus("microphone", undefined);
@@ -79,6 +94,7 @@ export function registerRecording(pi: ExtensionAPI, dir: string, io = { openMicr
 	pi.on("session_shutdown", async () => {
 		closed = true;
 		clearTimeout(limit);
+		clearWidget();
 		const active = mic;
 		mic = undefined;
 		await active?.close();
