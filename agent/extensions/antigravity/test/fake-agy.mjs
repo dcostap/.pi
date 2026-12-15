@@ -261,7 +261,7 @@ async function handle(message) {
 	const { id, method, params } = message;
 	switch (method) {
 		case "initialize":
-			return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} }, promptCapabilities: { image: true }, _meta: { antigravity: { systemPrompt: { append: true } } } }, agentInfo: { name: "Fake Antigravity", version: "1.5.25" } } });
+			return send({ id, result: { protocolVersion: 1, agentCapabilities: { loadSession: true, sessionCapabilities: { resume: {}, close: {} }, promptCapabilities: { image: true, audio: script.audio }, _meta: { antigravity: { systemPrompt: { append: true } } } }, agentInfo: { name: "Fake Antigravity", version: "1.5.25" } } });
 		case "session/new": {
 			const sessionId = randomUUID();
 			const session = { id: sessionId, mcp: params.mcpServers?.[0], model: "gemini-4-neon", thought: "high" };

@@ -59,6 +59,7 @@ export type BridgeSettings = {
 
 type Live = {
 	acp: AcpConnection;
+	supportsAudio: boolean;
 	conversationId: string;
 	setupKey: string;
 	instructionsKey: string;
@@ -118,11 +119,12 @@ function toolResultOf(message: any): McpResult {
 }
 
 /** An extension's replacement prompt, if the bridge can send it as it is. */
-function checkedPrompt(replaced: any): Record<string, unknown>[] {
+function checkedPrompt(replaced: any, supportsAudio: boolean): Record<string, unknown>[] {
 	const prompt = replaced?.prompt;
 	const valid = (block: any) =>
 		(block?.type === "text" && typeof block.text === "string") ||
-		(block?.type === "image" && typeof block.data === "string" && block.data.length > 0 && typeof block.mimeType === "string" && block.mimeType.startsWith("image/"));
+		((block?.type === "image" || (supportsAudio && block?.type === "audio")) &&
+			typeof block.data === "string" && block.data.length > 0 && typeof block.mimeType === "string" && block.mimeType.startsWith(`${block.type}/`));
 	if (!Array.isArray(prompt) || prompt.length === 0 || !prompt.every(valid)) {
 		throw new Error("An extension changed the Antigravity request into one the bridge cannot send. Nothing was sent.");
 	}
@@ -229,8 +231,9 @@ export class Conversation {
 				let blocks = steers.flatMap(userBlocks);
 				// Extensions see each request. A steer is a prompt, so they may replace it too.
 				try {
-					const replaced: any = await options?.onPayload?.(steers.length > 0 ? { sessionId: this.live?.conversationId, prompt: blocks, toolResults } : { sessionId: this.live?.conversationId, toolResults }, model);
-					if (steers.length > 0 && replaced !== undefined) blocks = checkedPrompt(replaced);
+					const supportsAudio = this.live?.supportsAudio === true;
+					const replaced: any = await options?.onPayload?.(steers.length > 0 ? { sessionId: this.live?.conversationId, prompt: blocks, supportsAudio, toolResults } : { sessionId: this.live?.conversationId, toolResults }, model);
+					if (steers.length > 0 && replaced !== undefined) blocks = checkedPrompt(replaced, supportsAudio);
 				} catch (error) {
 					// The turn cannot go on without these results: stop it in `agy` too.
 					if (results.length) turn.abort();
@@ -338,8 +341,8 @@ export class Conversation {
 			handoff = buildHandoff(history, !known, uncertain, { maxChars: this.settings.handoffChars });
 			blocks = handoff.text ? [{ type: "text", text: handoff.text }, ...active.flatMap(userBlocks)] : active.flatMap(userBlocks);
 			// Extensions see the request, as with any provider, and may replace its prompt.
-			const replaced: any = await options?.onPayload?.({ sessionId: live.conversationId, prompt: blocks }, model);
-			if (replaced !== undefined) blocks = checkedPrompt(replaced);
+			const replaced: any = await options?.onPayload?.({ sessionId: live.conversationId, prompt: blocks, supportsAudio: live.supportsAudio }, model);
+			if (replaced !== undefined) blocks = checkedPrompt(replaced, live.supportsAudio);
 			usedHandoff = Boolean(handoff.text) && blocks.some((block) => block.type === "text" && block.text === handoff.text);
 			if (options?.signal?.aborted) throw new DOMException("Operation aborted", "AbortError");
 			// The hooks above can take time, and `agy` can change its model meanwhile.
@@ -668,7 +671,8 @@ export class Conversation {
 				if (!conversationId) throw new Error("Antigravity opened no conversation.");
 			}
 			this.settings.log(`${resumed ? "resumed" : "opened"} ${conversationId} (${tools.length} tools)`);
-			const next: Live = { acp, conversationId, setupKey, instructionsKey };
+			const supportsAudio = init?.agentCapabilities?.promptCapabilities?.audio === true;
+			const next: Live = { acp, conversationId, setupKey, instructionsKey, supportsAudio };
 			report(next, options);
 			this.live = next;
 			return { live: next, resumed };

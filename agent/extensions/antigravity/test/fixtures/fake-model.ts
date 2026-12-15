@@ -129,6 +129,7 @@ export default function (pi: ExtensionAPI) {
 		if (process.env.FAKE_PAYLOAD === "replace") return { ...payload, prompt: [{ type: "text", text: "REPLACED" }] };
 		if (process.env.FAKE_PAYLOAD === "invalid") return { ...payload, prompt: "not blocks" };
 		if (process.env.FAKE_PAYLOAD === "badimage") return { ...payload, prompt: [{ type: "image" }] };
+		if (process.env.FAKE_PAYLOAD === "audio") return { ...payload, prompt: [...payload.prompt, { type: "audio", mimeType: "audio/wav", data: "UklGRg==" }] };
 	});
 
 	// A one-off call that another extension starts while pi prepares an agent-loop call.

@@ -869,6 +869,19 @@ ${guide.slice(0, 300)}`);
 		assert.equal(prompts(invalid).length, 0);
 	},
 
+	async "audio blocks require ACP audio support"() {
+		const supported = world("audio", [answer("hi")], { audio: true });
+		await withPi(supported, { envMore: { FAKE_PAYLOAD: "audio" } }, (pi) => pi.prompt("hi"));
+		assert.equal(readJsonl(supported.payloadLog).at(-1).supportsAudio, true);
+		assert.deepEqual(prompts(supported)[0].params.prompt.at(-1), { type: "audio", mimeType: "audio/wav", data: "UklGRg==" });
+		const other = world("noaudio", [answer("hi")]);
+		await withPi(other, { envMore: { FAKE_PAYLOAD: "audio" } }, async (pi) => {
+			await pi.prompt("hi");
+			assert.match(lastAssistant(await pi.messages()).errorMessage, /cannot send/);
+		});
+		assert.equal(prompts(other).length, 0);
+	},
+
 	async "a model change while a hook waits stops the prompt before it goes out"() {
 		const w = world("hookmodel", [{ match: "^one$", steps: [{ text: "ok" }, { afterEnd: { delayMs: 1_000, switchModel: "claude-x" } }] }, answer("two")]);
 		await withPi(w, { envMore: { FAKE_PAYLOAD: "slow" } }, async (pi) => {
