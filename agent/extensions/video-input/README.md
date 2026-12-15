@@ -12,11 +12,13 @@ You can attach MP4, MOV, M4V, WebM, MKV and AVI files. Quote paths that contain 
 
 Pi sends the filename and a random video ID. The extension does not upload the original file. It accepts media requests only for attachments in user messages in the current context. It checks the file identity, size and timestamps before each read. If you change a recording, attach it again.
 
-With GPT-6.3 Astra on Responses or Codex, Pi requests [client-side video understanding](https://developers.openai.com/api/docs/guides/tools-video-understanding). The model can ask for metadata, timestamped frames, audio, or both. FFmpeg reads the requested interval locally. Several requests can cover the entire recording. Each model turn can incur charges. The extension does not start a separate model session.
+Codex does not accept the native `video_read` tool. On Codex and other image models, Pi offers `read_video` from the first request. The model can request metadata and timestamped JPEG frames. These ordinary tool results can appear in the session log and later context. This mode does not include sound.
 
-Pi keeps native media results in memory and can resend them in later requests to the same provider. The session log stores the local path, metadata, calls and summaries, not native media bytes. After a reload, Pi can read the original again. Each read permits up to 120 seconds and 64 frames. The native media cache holds up to 48 MiB of encoded results.
+With GPT-6.3 Astra on the OpenAI Responses API, Pi requests [client-side video understanding](https://developers.openai.com/api/docs/guides/tools-video-understanding). The model can ask for metadata, timestamped frames, audio, or both. If the endpoint rejects native video, retry manually for sampled images. Pi does not retry the turn automatically.
 
-If the endpoint rejects native video, Pi does not retry the turn. Retry manually for sampled images. Other image models can use `read_video` to request timestamped JPEG frames. These ordinary tool results can appear in the session log and later context. This fallback does not include sound.
+FFmpeg reads the requested interval locally. Requests can cover the entire recording. Pi sets no duration, sampling rate or frame count limit. Large reads can consume substantial memory and model context. Each model turn can incur charges.
+
+Pi keeps native media results in memory and can resend them to the same provider. To fit OpenAI's request limits, Pi gives newer reads priority and replaces omitted media with a note. The session log stores the local path, metadata, calls and summaries, not native media bytes. After a reload, Pi can read the original again.
 
 ## Check
 

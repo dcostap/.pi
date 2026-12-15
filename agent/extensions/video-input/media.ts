@@ -7,6 +7,8 @@ import { promisify } from "node:util";
 import { monoWav } from "../_shared/media";
 
 const run = promisify(execFile);
+export const inlineLimit = 512 * 1024 * 1024; // OpenAI Responses, after base64 encoding.
+const mediaLimit = 50 * 1024 * 1024; // One source JPEG or encoded audio URL.
 const formats = ["-protocol_whitelist", "file", "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"];
 const remote = /^[\\/]{2}/;
 export const videoFile = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
@@ -51,7 +53,7 @@ export type Media = {
 };
 
 function frameFilter({ fps, size, crop }: NonNullable<Segment["frames"]>, video: Video, duration: number) {
-	if (!Number.isFinite(fps) || fps <= 0 || fps > 120 || duration * fps > 64) throw new Error("Request at most 64 frames and 120 fps per read.");
+	if (!Number.isFinite(fps) || fps <= 0) throw new Error("Specify a positive frame rate.");
 	// Select original frames, not synthetic fps-filter timestamps. showinfo gives the presentation times after seeking.
 	const filters = [`trim=duration=${duration}`, `select='isnan(prev_selected_t)+gt(floor(t*${fps}+0.00001),floor(prev_selected_t*${fps}+0.00001))'`];
 	if (crop) {
@@ -61,7 +63,7 @@ function frameFilter({ fps, size, crop }: NonNullable<Segment["frames"]>, video:
 		filters.push(`crop=${width}:${height}:${x}:${y}:exact=1`);
 	}
 	const { width, height } = size ?? crop ?? video.metadata;
-	if (![width, height].every(n => Number.isSafeInteger(n) && n > 0 && n <= 8192) || width * height > 9000000) throw new Error("Request smaller frames.");
+	if (![width, height].every(n => Number.isSafeInteger(n) && n > 0 && n <= 65535)) throw new Error("Invalid JPEG dimensions.");
 	if (size) filters.push(`scale=${width}:${height}`);
 	return [...filters, "showinfo"].join(",");
 }
@@ -69,7 +71,7 @@ function frameFilter({ fps, size, crop }: NonNullable<Segment["frames"]>, video:
 export async function readSegment(cwd: string, video: Video, segment: Segment, signal?: AbortSignal): Promise<Media> {
 	const { start_seconds: start, end_seconds, modalities, frames } = segment;
 	const duration = Math.min(end_seconds, video.metadata.duration_seconds) - start;
-	if (!Number.isFinite(start) || !Number.isFinite(end_seconds) || start < 0 || duration <= 0 || duration > 120) throw new Error("Choose up to 120 seconds inside the video.");
+	if (!Number.isFinite(start) || !Number.isFinite(end_seconds) || start < 0 || duration <= 0) throw new Error("Choose a nonempty interval inside the video.");
 	if (!Array.isArray(modalities) || modalities.some(m => m !== "frames" && m !== "audio") || modalities.includes("frames") !== !!frames) throw new Error("Invalid video modalities.");
 	const filter = frames && frameFilter(frames, video, duration);
 	const decode = async (args: string[]) => {
@@ -78,7 +80,7 @@ export async function readSegment(cwd: string, video: Video, segment: Segment, s
 		try {
 			return await run("ffmpeg", ["-hide_banner", "-nostdin", "-nostats", ...formats, "-threads", "2", "-filter_threads", "1",
 				"-ss", String(start), "-t", String(duration), "-i", video.path, ...args, "pipe:1"],
-			{ cwd, signal, encoding: "buffer", windowsHide: true, timeout: 30000, maxBuffer: 16 * 1024 * 1024 });
+			{ cwd, signal, encoding: "buffer", windowsHide: true, maxBuffer: inlineLimit * 3 / 4 });
 		} catch {
 			signal?.throwIfAborted();
 			// Decoder errors can contain private paths and file contents.
@@ -87,7 +89,7 @@ export async function readSegment(cwd: string, video: Video, segment: Segment, s
 	};
 	const output: Media = {};
 	if (filter) {
-		const { stdout, stderr } = await decode(["-map", "0:V:0", "-vf", filter, "-fps_mode", "passthrough", "-frames:v", "64",
+		const { stdout, stderr } = await decode(["-map", "0:V:0", "-vf", filter, "-fps_mode", "passthrough",
 			"-threads", "1", "-c:v", "mjpeg", "-q:v", "3", "-f", "image2pipe"]);
 		const endMarker = Buffer.from([0xff, 0xd9]);
 		const times = stderr.toString().matchAll(/\[Parsed_showinfo_[^\]]+\]\s+n:\s*\d+\s+pts:.*?pts_time:\s*(\S+)/g);
@@ -97,15 +99,20 @@ export async function readSegment(cwd: string, video: Video, segment: Segment, s
 			const end = stdout.indexOf(endMarker, offset);
 			const time = Number(stamp);
 			if (end < 0 || !(time >= 0 && time < duration)) throw new Error("Invalid video timestamps.");
+			if (end + 2 - offset > mediaLimit) throw new Error("JPEG exceeds 50 MiB. Request smaller frames.");
 			output.frames.push({ timestamp_seconds: start + time, image_url: `data:image/jpeg;base64,${stdout.toString("base64", offset, end + 2)}` });
 			offset = end + 2;
 		}
 		if (!offset || offset !== stdout.length) throw new Error("No complete frame in this interval.");
 	}
 	if (modalities.includes("audio") && video.metadata.has_audio) {
+		const samplesWanted = Math.round(duration * 24000);
+		if ("data:audio/wav;base64,".length + 4 * Math.ceil((44 + 2 * samplesWanted) / 3) > mediaLimit) {
+			throw new Error("Encoded audio exceeds 50 MiB. Request a shorter interval.");
+		}
 		const { stdout } = await decode(["-map", "0:a:0", "-af", "aresample=24000:async=1:first_pts=0", "-ac", "1", "-f", "f32le"]);
 		if (stdout.length) {
-			const samples = new Float32Array(stdout.buffer, stdout.byteOffset, Math.min(stdout.length / 4, Math.round(duration * 24000)));
+			const samples = new Float32Array(stdout.buffer, stdout.byteOffset, Math.min(stdout.length / 4, samplesWanted));
 			output.audio = { start_seconds: start, audio_url: `data:audio/wav;base64,${monoWav(samples, 24000).toString("base64")}` };
 		}
 	}

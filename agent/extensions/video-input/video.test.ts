@@ -10,6 +10,7 @@ import { inspect, readSegment } from "./media";
 // Exercise Pi's actual Responses serializer and agent loop. Only the HTTP peer is fake.
 test.each(["responses", "codex-sse", "codex-ws", "images"])("Pi serves video calls without uploading the original (%s)", async mode => {
 	const api = mode.startsWith("codex") ? "openai-codex-responses" : "openai-responses";
+	const localFrames = mode !== "responses";
 	const root = mkdtempSync(join(tmpdir(), "pi-video-"));
 	const agent = join(root, "agent");
 	const model = mode === "images" ? "image-model" : "gpt-6.3-astra";
@@ -23,7 +24,7 @@ test.each(["responses", "codex-sse", "codex-ws", "images"])("Pi serves video cal
 		const answer = { type: "message", id: "msg_done", role: "assistant", status: "completed", content: [{ type: "output_text", text: "Done", annotations: [] }] };
 		const fallback = { type: "function_call", id: "fc_one", name: "read_video", call_id: "call_images", status: "completed",
 			arguments: JSON.stringify({ video_id: JSON.stringify(requests[0].input).match(/#([a-f0-9]{16})\]/)?.[1], start_seconds: 0, end_seconds: 1 }) };
-		const item = mode === "images" ? (requests.length === 1 ? fallback : answer) : requests.length === 1 ? meta : requests.length === 2 ? read : answer;
+		const item = localFrames ? (requests.length === 1 ? fallback : answer) : requests.length === 1 ? meta : requests.length === 2 ? read : answer;
 		return [
 			{ type: "response.created", response: { id: `resp_${requests.length}` } },
 			{ type: "response.output_item.added", output_index: 0, item },
@@ -56,10 +57,12 @@ test.each(["responses", "codex-sse", "codex-ws", "images"])("Pi serves video cal
 			"--mode", "json", "-p", `Inspect @"${name}" now.`], { cwd: root, env: { ...process.env, PI_CODING_AGENT_DIR: agent }, stdout: "pipe", stderr: "pipe", timeout: 25000 });
 		const [code, out, err] = await Promise.all([pi.exited, new Response(pi.stdout).text(), new Response(pi.stderr).text()]);
 		assert.equal(code, 0, err + out.slice(-500));
-		if (mode === "images") {
+		if (localFrames) {
+			if (mode === "codex-ws") assert.equal(requests[0].type, "response.create");
+			assert.ok(!requests[0].tools.some((t: any) => t.type === "video_read"), "Codex error: Unsupported tool type: video_read");
+			assert.doesNotMatch(JSON.stringify(requests), /input_video_reference/);
 			assert.equal(requests.length, 2, err + out.slice(-800));
 			assert.ok(requests[0].tools.some((t: any) => t.name === "read_video"));
-			assert.ok(!requests[0].tools.some((t: any) => t.type === "video_read"));
 			const result = requests[1].input.find((m: any) => m.type === "function_call_output");
 			assert.match(JSON.stringify(result), /data:image\/jpeg;base64,/);
 			assert.doesNotMatch(JSON.stringify(requests), /data:audio\//);
@@ -67,10 +70,6 @@ test.each(["responses", "codex-sse", "codex-ws", "images"])("Pi serves video cal
 		}
 		assert.equal(requests.length, 3, err + out.slice(-800));
 		const [first, second, third] = requests;
-		if (mode === "codex-ws") assert.equal(first.type, "response.create");
-		for (const request of [second, third]) {
-			if (request.previous_response_id) assert.ok(!request.input.some((item: any) => item.type?.endsWith("_call")), "Do not repeat a native call already in the WebSocket history");
-		}
 		assert.ok(first.tools.some((t: any) => t.type === "video_read" && t.execution === "client"));
 		assert.ok(!first.tools.some((t: any) => t.name === "read_video"));
 		const user = first.input.find((m: any) => m.role === "user");
@@ -105,7 +104,7 @@ test("only an attached, unchanged video in this branch can supply frames", async
 		const handlers: Record<string, Function> = {};
 		const entries: any[] = [];
 		let tools = ["read"], draft = "", tool: any;
-		const ctx = { cwd, hasUI: true, model: { id: "gpt-6.3-astra", provider: "fixture", api: "openai-codex-responses" },
+		const ctx = { cwd, hasUI: true, model: { id: "gpt-6.3-astra", provider: "fixture", api: "openai-responses" },
 			sessionManager: { getBranch: () => entries }, ui: { notify() {}, getEditorText: () => draft, setEditorText(text: string) { draft = text; } } };
 		function load() {
 			videoInput({ on(name: string, handler: Function) { handlers[name] = handler; },
@@ -139,10 +138,25 @@ test("only an attached, unchanged video in this branch can supply frames", async
 		assert.ok(video);
 		const range = { start_seconds: 0, end_seconds: 1, modalities: ["frames"], frames: { fps: 1 } };
 		await assert.rejects(readSegment(cwd, video, { ...range, frames: { fps: 1, crop: { x: 0, y: 0, width: 321, height: 100 } } }), /Crop/);
-		await assert.rejects(readSegment(cwd, video, { ...range, frames: { fps: 99 } }), /64 frames/);
+		await assert.rejects(readSegment(cwd, video, { ...range, frames: { fps: 0 } }), /frame rate/);
 		await assert.rejects(readSegment(cwd, video, range, AbortSignal.abort()), /abort/i);
 		await assert.rejects(readSegment(cwd, video, { start_seconds: 0, end_seconds: 1, modalities: ["audio"] }), /No audio/);
 		writeFileSync(path, "replaced");
 		assert.match((await read(video_id)).content[0].text, /changed/);
+	} finally { rmSync(cwd, { recursive: true, force: true }); }
+});
+
+test("long and high-rate reads return the entire requested interval", async () => {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-video-range-"));
+	try {
+		for (const [seconds, fps] of [[125, 1], [1, 144]]) {
+			const name = `clip-${fps}.mp4`;
+			execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", `testsrc2=s=128x72:r=${fps}:d=${seconds}`, "-c:v", "libx264", name], { cwd, windowsHide: true });
+			const video = await inspect(cwd, name);
+			assert.ok(video);
+			const media = await readSegment(cwd, video, { start_seconds: 0, end_seconds: seconds, modalities: ["frames"], frames: { fps } });
+			assert.equal(media.frames?.length, seconds * fps);
+			assert.ok(Math.abs(media.frames!.at(-1)!.timestamp_seconds - (seconds - 1 / fps)) < 0.001);
+		}
 	} finally { rmSync(cwd, { recursive: true, force: true }); }
 });

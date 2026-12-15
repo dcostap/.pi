@@ -1,15 +1,44 @@
 import type { ExtensionAPI, ProviderStreamEvent } from "@earendil-works/pi-coding-agent";
-import { createHash } from "node:crypto";
 import { isAbsolute, basename } from "node:path";
 import { Type } from "typebox";
 import { attachmentPaths } from "../_shared/media";
-import { inspect, readSegment, videoFile, type Media, type Segment, type Video } from "./media";
+import { inspect, readSegment, videoFile, inlineLimit, type Media, type Segment, type Video } from "./media";
 
 const entry = "video-input";
 const tool = "read_video";
 const marker = /\[Video: [^\r\n]*? #([a-f0-9]{16})\]/g;
 type Call = { type: "video_metadata_call" | "video_read_call"; id: string; call_id: string; video_id: string; execution: "client" } & Partial<Segment>;
-type Exchange = { provider: string; call: Call; output?: Video["metadata"] | Media | string; bytes?: number };
+type Exchange = { provider: string; call: Call; output?: Video["metadata"] | Media | string };
+
+// OpenAI counts replayed media in each request. Keep the latest reads, not a lifetime quota.
+function fitRequest(input: any[], exchanges: Map<string, Exchange>) {
+	let bytes = inlineLimit - 1;
+	let audio = 64 * 1024 * 1024;
+	for (const item of input) {
+		const parts = item.content ?? item.output;
+		if (!Array.isArray(parts)) continue;
+		for (const part of parts) {
+			const url = part.image_url ?? part.audio_url;
+			if (typeof url === "string" && url.startsWith("data:")) bytes -= url.length;
+		}
+	}
+	for (let i = input.length - 1; i >= 0; i--) {
+		const item = input[i];
+		if (item.type !== "video_read_call_output" || !item.output || typeof item.output === "string") continue;
+		const media: Media = item.output;
+		const wav = media.audio?.audio_url ?? "";
+		const decoded = wav ? Buffer.byteLength(wav.slice(wav.indexOf(",") + 1), "base64") - 44 : 0;
+		const size = (media.frames ?? []).reduce((n, f) => n + f.image_url.length, wav.length);
+		if (size > bytes || decoded > audio) {
+			item.output = "Media omitted to fit the request. Read a shorter interval or smaller frames if needed.";
+			const pair = exchanges.get(item.call_id);
+			if (pair) pair.output = item.output;
+		} else {
+			bytes -= size;
+			audio -= decoded;
+		}
+	}
+}
 
 function references(content: any, videos: Map<string, Video>) {
 	const text = typeof content === "string" ? content : Array.isArray(content) ? content.map(p => p.text).join("\n") : "";
@@ -22,7 +51,6 @@ export default function videoInput(pi: ExtensionAPI) {
 	const rejected = new Set<string>();
 	// Keep the native payload outside Pi's session log. A resumed session can ask for fresh reads.
 	const exchanges = new Map<string, Exchange>();
-	let remaining = 48 * 1024 * 1024;
 	let native: string | undefined;
 	const pending = new Map<number, Call>();
 	let observing = false;
@@ -82,7 +110,6 @@ export default function videoInput(pi: ExtensionAPI) {
 		for (const m of messages) if (m.role === "user") for (const id of references(m.content, videos)) active.add(id);
 		for (const [id, pair] of exchanges) {
 			if (active.has(pair.call.video_id)) continue;
-			remaining += pair.bytes ?? 0;
 			exchanges.delete(id);
 		}
 	});
@@ -92,8 +119,9 @@ export default function videoInput(pi: ExtensionAPI) {
 		pending.clear();
 		const model = ctx.model;
 		const body = payload as any;
+		// Codex rejects the Responses API's video_read tool. Use Pi's image tool from the first request.
 		if (!videos.size || !model || model.id !== "gpt-6.3-astra" || body?.model !== model.id || !Array.isArray(body.input)
-			|| !["openai-responses", "openai-codex-responses"].includes(model.api) || rejected.has(model.provider)
+			|| model.api !== "openai-responses" || rejected.has(model.provider)
 			|| !pi.getActiveTools().includes(tool)) return;
 		const ids = new Set<string>();
 		for (const item of body.input) {
@@ -111,7 +139,6 @@ export default function videoInput(pi: ExtensionAPI) {
 		// Pi serializes our local calls as functions. Restore the original native items for Responses replay.
 		const keep = (t: any) => t.name !== tool;
 		body.tools = [...(body.tools ?? []).filter(keep), { type: "video_read", execution: "client" }];
-		let lastCall: string | undefined;
 		body.input = body.input.flatMap((item: any) => {
 			if (item.type === "additional_tools" || item.type === "tool_search_output") {
 				item.tools = item.tools.filter(keep);
@@ -120,19 +147,12 @@ export default function videoInput(pi: ExtensionAPI) {
 			const pair = exchanges.get(item.call_id);
 			if (!pair || pair.provider !== model.provider || !ids.has(pair.call.video_id)) return [item];
 			const { call, output } = pair;
-			if (item.type === "function_call" && item.name === tool) {
-				lastCall = call.call_id;
-				return [call];
-			}
+			if (item.type === "function_call" && item.name === tool) return [call];
 			if (item.type !== "function_call_output") return [item];
 			return [{ type: `${call.type}_output`, execution: "client", call_id: call.call_id,
 				...(call.type === "video_read_call" && { status: "completed" }), output: output ?? "Video read cancelled." }];
 		});
-		// Pi's WebSocket cache omits unrecognized response items. Start a new prefix after a native
-		// read so Pi cannot send the call a second time alongside previous_response_id.
-		if (lastCall && model.api === "openai-codex-responses") {
-			body.prompt_cache_key = createHash("sha256").update(`${body.prompt_cache_key}:${lastCall}`).digest("hex");
-		}
+		fitRequest(body.input, exchanges);
 		return body;
 	});
 
@@ -193,10 +213,6 @@ export default function videoInput(pi: ExtensionAPI) {
 				const media = await readSegment(ctx.cwd, video, segment, signal);
 				if (!pair) return { content: media.frames!.flatMap(f => [{ type: "text" as const, text: `${f.timestamp_seconds}s` },
 					{ type: "image" as const, mimeType: "image/jpeg", data: f.image_url.split(",")[1] }]), details: {} };
-				const size = (media.audio?.audio_url.length ?? 0) + (media.frames ?? []).reduce((n, f) => n + f.image_url.length, 0);
-				if (size > remaining) throw new Error("Video memory limit reached. Start another session.");
-				remaining -= size;
-				pair.bytes = size;
 				pair.output = media;
 				return result(`${segment.start_seconds}–${segment.end_seconds}s: ${media.frames?.length ?? 0} frames${media.audio ? " and audio" : ""}.`);
 			} catch (error) {
