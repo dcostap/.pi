@@ -1,7 +1,6 @@
 import { extname } from "node:path";
 
 export const audioTypes = { wav: "audio/wav", mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", webm: "audio/webm" };
-export const videoFile = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 
 export function attachmentPaths(text: string) {
 	const matches = [...text.matchAll(/(?<!\S)@(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?!["'])\S+?))(?=[.,;!?)]*(?:\s|$))/g)];
@@ -13,8 +12,8 @@ export function mediaSpans(line: string) {
 	return attachmentPaths(line).flatMap(({ start, token, path }) => {
 		if (/^(?:[\\/]{2}|[a-z]+:\/\/)/i.test(path)) return [];
 		const ext = extname(path).slice(1).toLowerCase();
-		const badge = ext === "webm" ? "📎 WebM" : videoFile.test(path) ? "🎬 Video" : Object.hasOwn(audioTypes, ext) ? "🎧 Audio" : null;
-		return badge ? [{ start, end: start + token.length, badge }] : [];
+		if (!Object.hasOwn(audioTypes, ext)) return [];
+		return [{ start, end: start + token.length, badge: ext === "webm" ? "📎 WebM" : "🎧 Audio" }];
 	});
 }
 

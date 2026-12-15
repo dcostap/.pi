@@ -102,6 +102,14 @@ test("ordinary prompts, filenames in prose and old prompts never trigger a file 
 	assert.equal(pi.entries.length, 0);
 });
 
+test("video files stay in the prompt as plain text, even when they contain audio", async () => {
+	execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=64x64:d=0.25", "-f", "lavfi", "-i", "sine=duration=0.25", "screen.webm"], { cwd: dir, windowsHide: true });
+	const pi = setup();
+	const text = 'Check @screen.webm and @"demo clip.mp4"';
+	assert.equal(await pi.input(text), text);
+	assert.equal(pi.entries.length, 0);
+});
+
 test("an audio-only WebM remains a voice attachment", async () => {
 	execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.25", "-c:a", "libopus", "voice.webm"], { cwd: dir, windowsHide: true });
 	const pi = setup();

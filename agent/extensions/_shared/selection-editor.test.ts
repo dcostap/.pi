@@ -17,14 +17,13 @@ function prompt() {
 	return { editor, close() { events.session_shutdown(); tui.stop(); } };
 }
 
-test("media paths light up in the editor without changing the draft, cursor or wrapping", () => {
+test("audio paths light up in the editor without changing the draft, cursor or wrapping", () => {
 	const { editor, close } = prompt();
 	try {
-		const path = '@"C:\\Users\\Dario Costa\\Documents\\demo clip.mp4"';
-		const draft = `Watch ${path}, then @notes.MP3.`;
+		const path = '@"C:\\Users\\Dario Costa\\Documents\\demo clip.wav"';
+		const draft = `Play ${path}, then @notes.MP3.`;
 		editor.setText(draft);
 		const rows = editor.render(100);
-		assert.match(rows[0], /🎬 Video/);
 		assert.match(rows[0], /🎧 Audio/);
 		assert.ok(rows[1].includes(`\x1b[36m${path}\x1b[39m`));
 		assert.ok(rows[1].includes("\x1b[36m@notes.MP3\x1b[39m."));
@@ -43,7 +42,7 @@ test("media paths light up in the editor without changing the draft, cursor or w
 test("bad quotes and ordinary filenames do not look like attachments", () => {
 	const { editor, close } = prompt();
 	try {
-		for (const text of ['"@C:\\Dario Costa\\demo.mp4"', '@"demo.mp4', 'plain.mp4', '@demo.mp4.bak', 'me@demo.mp4', '@https://example.com/a.mp4']) {
+		for (const text of ['"@C:\\Dario Costa\\demo.wav"', '@"demo.wav', 'plain.wav', '@demo.wav.bak', 'me@demo.wav', '@https://example.com/a.wav', '@"demo clip.mp4"']) {
 			editor.setText(text);
 			assert.doesNotMatch(editor.render(100).join(""), /🎬|🎧|\x1b\[36m/);
 		}
