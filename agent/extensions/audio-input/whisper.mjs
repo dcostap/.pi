@@ -1,8 +1,21 @@
 // Keep native inference outside Pi. Exiting releases the model and all GPU buffers.
 import { spawnSync } from "node:child_process";
+import { readSync } from "node:fs";
 import { setPriority } from "node:os";
 import { buffer } from "node:stream/consumers";
 import { TranscribeModel } from "transcribe-cpp";
+
+// Anvil supplies the frame length. On Windows its pipe can stall if Node waits for EOF.
+function readFrame(length) {
+	if (!Number.isSafeInteger(length) || length < 1 || length > 15 * 1024 * 1024) throw new Error("Invalid audio size.");
+	const input = Buffer.alloc(length);
+	for (let offset = 0; offset < length;) {
+		const n = readSync(0, input, offset, length - offset);
+		if (!n) throw new Error("Incomplete audio frame.");
+		offset += n;
+	}
+	return input;
+}
 
 // Whisper detects one language per run. Give it a fresh start at a pause near
 // each 30-second window boundary. Leave continuous speech to its long-form decoder.
@@ -30,7 +43,7 @@ function* sections(pcm) {
 
 try {
 	setPriority(10);
-	const input = await buffer(process.stdin);
+	const input = process.argv[3] === undefined ? await buffer(process.stdin) : readFrame(Number(process.argv[3]));
 	// Let MP4 seek to its index, but never let a playlist open another file or URL.
 	const audio = spawnSync("ffmpeg", [
 		"-v", "error", "-nostdin", "-protocol_whitelist", "cache,pipe", "-read_ahead_limit", "-1", "-i", "cache:pipe:0",
