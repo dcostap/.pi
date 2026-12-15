@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir, stat, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { monoWav } from "../_shared/media";
 
 const worker = fileURLToPath(new URL("./whisper.mjs", import.meta.url));
 const model = "whisper-large-v3-Q4_K_M.gguf";
@@ -29,27 +30,6 @@ export async function whisper(dir: string, cwd: string, bytes: Buffer, signal: A
 	return text;
 }
 
-// Keep the take even when the MP3 encoder is missing or fails. The recorder supplies mono 16 kHz PCM.
-function recoveryWav(samples: Float32Array) {
-	const wav = Buffer.alloc(44 + samples.length * 2);
-	wav.write("RIFF", 0);
-	wav.writeUInt32LE(wav.length - 8, 4);
-	wav.write("WAVEfmt ", 8);
-	wav.writeUInt32LE(16, 16);
-	wav.writeUInt16LE(1, 20);
-	wav.writeUInt16LE(1, 22);
-	wav.writeUInt32LE(16000, 24);
-	wav.writeUInt32LE(32000, 28);
-	wav.writeUInt16LE(2, 32);
-	wav.writeUInt16LE(16, 34);
-	wav.write("data", 36);
-	wav.writeUInt32LE(wav.length - 44, 40);
-	for (let i = 0; i < samples.length; i++) {
-		wav.writeInt16LE(Math.max(-32768, Math.min(32767, Math.round(samples[i] * 32768))), 44 + i * 2);
-	}
-	return wav;
-}
-
 export async function saveRecording(dir: string, cwd: string, samples: Float32Array) {
 	if (!samples.length) throw new Error("The microphone returned no audio.");
 	const mp3 = await run(cwd, "ffmpeg", [
@@ -59,7 +39,7 @@ export async function saveRecording(dir: string, cwd: string, samples: Float32Ar
 	const folder = join(dir, "recordings");
 	await mkdir(folder, { recursive: true, mode: 0o700 });
 	const path = join(folder, `${new Date().toISOString().replaceAll(":", "-")}-${randomUUID().slice(0, 8)}.${mp3?.length ? "mp3" : "wav"}`);
-	await writeFile(path, mp3?.length ? mp3 : recoveryWav(samples), { flag: "wx", mode: 0o600 });
+	await writeFile(path, mp3?.length ? mp3 : monoWav(samples, 16000), { flag: "wx", mode: 0o600 });
 	return path;
 }
 

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -99,6 +100,15 @@ test("ordinary prompts, filenames in prose and old prompts never trigger a file 
 	assert.deepEqual(await pi.request(router, structuredClone(payload)), payload);
 	assert.equal(pi.fetches(), 0);
 	assert.equal(pi.entries.length, 0);
+});
+
+test("an audio-only WebM remains a voice attachment", async () => {
+	execFileSync("ffmpeg", ["-v", "error", "-f", "lavfi", "-i", "sine=duration=0.25", "-c:a", "libopus", "voice.webm"], { cwd: dir, windowsHide: true });
+	const pi = setup();
+	const text = await pi.input("Listen to @voice.webm");
+	assert.match(text, /\[Audio: voice.webm/);
+	const result = await pi.request(codex, { model: codex.id, input: [{ role: "user", content: text }] });
+	assert.match(result.input[0].content[1].audio_url, /^data:audio\/webm;base64,/);
 });
 
 test("a quoted attachment reaches only the correct Responses user message and survives resume", async () => {

@@ -1,10 +1,13 @@
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { execFile } from "node:child_process";
 import { createHash } from "node:crypto";
 import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
+import { promisify } from "node:util";
 import { Type } from "typebox";
+import { attachmentPaths } from "../_shared/media";
 import { whisper } from "./local";
 import { appendDraft } from "./recording";
 
@@ -22,8 +25,7 @@ type Options = {
 
 // Match only attachments in new input. Never infer a permission to read files from model history.
 function attachments(text: string) {
-	const matches = [...text.matchAll(/(?<!\S)@(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\S+?))(?=[.,;!?)]*(?:\s|$))/g)];
-	const paths = matches.map(m => ({ start: m.index, token: m[0], path: m[1] ?? m[2] ?? m[3] }));
+	const paths = attachmentPaths(text);
 	if (!paths.length && !/[\r\n]/.test(text)) {
 		const path = text.trim().replace(/^(["'])(.*)\1$/, "$2");
 		if (!/^[a-z]+:\/\//i.test(path)) paths.push({ start: 0, token: text, path });
@@ -153,6 +155,14 @@ export function registerAudioInput(pi: ExtensionAPI, options: Options) {
 		for (const ref of attachments(event.text)) {
 			const path = audioPath(ctx, ref.path);
 			try {
+				// WebM can contain a screen recording. Never send that whole file as microphone audio.
+				if (/\.webm$/i.test(path)) {
+					if (/^[\\/]{2}/.test(path)) throw new Error("Select a local file.");
+					const { stdout } = await promisify(execFile)("ffprobe", ["-v", "error", "-protocol_whitelist", "file",
+						"-format_whitelist", "matroska,webm", "-select_streams", "V", "-show_entries", "stream=index", "-of", "csv=p=0", path],
+					{ cwd: ctx.cwd, windowsHide: true, timeout: 10000 });
+					if (stdout.trim()) continue;
+				}
 				const { hash } = await load(path);
 				const clip = { path, hash, format: extname(path).slice(1).toLowerCase() as Clip["format"] };
 				pending.push(clip);

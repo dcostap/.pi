@@ -41,7 +41,7 @@ Pi saves recordings under `~/.pi/agent/audio-input/recordings/` and plain text t
 
 ## Install on another PC
 
-Install Node.js, FFmpeg and FFplay. Run these commands in Git Bash from the `.pi` repository:
+Install Node.js, FFmpeg, FFprobe and FFplay. Pi uses FFprobe to distinguish WebM audio from [video](../video-input/README.md). Run these commands in Git Bash from the `.pi` repository:
 
 ```bash
 npm ci --prefix agent/extensions/audio-input --ignore-scripts
