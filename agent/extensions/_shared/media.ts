@@ -1,6 +1,21 @@
+import { extname } from "node:path";
+
+export const audioTypes = { wav: "audio/wav", mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", webm: "audio/webm" };
+export const videoFile = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
+
 export function attachmentPaths(text: string) {
-	const matches = [...text.matchAll(/(?<!\S)@(?:"([^"\r\n]+)"|'([^'\r\n]+)'|(\S+?))(?=[.,;!?)]*(?:\s|$))/g)];
+	const matches = [...text.matchAll(/(?<!\S)@(?:"([^"\r\n]+)"|'([^'\r\n]+)'|((?!["'])\S+?))(?=[.,;!?)]*(?:\s|$))/g)];
 	return matches.map(m => ({ start: m.index, token: m[0], path: m[1] ?? m[2] ?? m[3] }));
+}
+
+// The editor checks syntax only. Never open a file or run FFprobe while the user types.
+export function mediaSpans(line: string) {
+	return attachmentPaths(line).flatMap(({ start, token, path }) => {
+		if (/^(?:[\\/]{2}|[a-z]+:\/\/)/i.test(path)) return [];
+		const ext = extname(path).slice(1).toLowerCase();
+		const badge = ext === "webm" ? "📎 WebM" : videoFile.test(path) ? "🎬 Video" : Object.hasOwn(audioTypes, ext) ? "🎧 Audio" : null;
+		return badge ? [{ start, end: start + token.length, badge }] : [];
+	});
 }
 
 // Mono float samples to a seekable PCM16 WAV. Pipes cannot patch the WAV header on close.

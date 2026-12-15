@@ -32,6 +32,7 @@ import { randomUUID } from "node:crypto";
 import { copyToClipboard, CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { keepCursorInRender } from "./_shared/cursor-render.ts";
+import { mediaSpans } from "./_shared/media.ts";
 
 type Pos = { line: number; col: number };
 type Range = { start: Pos; end: Pos };
@@ -144,6 +145,7 @@ function loadInlinePromptCandidates(pi: ExtensionAPI): InlinePromptCandidate[] {
 }
 
 class SelectionEditor extends CustomEditor {
+	private readonly media = new Map<number, ReturnType<typeof mediaSpans>>();
 	private selectionAnchor: Pos | null = null;
 	private inlinePromptCompletion: InlinePromptCompletion | null = null;
 	private inlinePromptContinuation: InlinePromptContinuation | null = null;
@@ -160,6 +162,7 @@ class SelectionEditor extends CustomEditor {
 
 	constructor(
 		private readonly inlinePromptCandidates: InlinePromptCandidate[],
+		private readonly highlightMedia: (text: string) => string,
 		...args: ConstructorParameters<typeof CustomEditor>
 	) {
 		super(...args);
@@ -320,8 +323,8 @@ class SelectionEditor extends CustomEditor {
 	}
 
 	private insertFilePathAtCursor(filePath: string, pushUndo: boolean): void {
-		const currentLine = this.state.lines[this.state.cursorLine] || "";
-		const charBeforeCursor = this.state.cursorCol > 0 ? currentLine[this.state.cursorCol - 1] : "";
+		const currentLine = this.i.state.lines[this.i.state.cursorLine] || "";
+		const charBeforeCursor = this.i.state.cursorCol > 0 ? currentLine[this.i.state.cursorCol - 1] : "";
 		const textToInsert = this.formatFileReference(filePath, charBeforeCursor);
 
 		this.i.cancelAutocomplete();
@@ -354,7 +357,7 @@ class SelectionEditor extends CustomEditor {
 	private shouldWrapPasteInMarkdownSeparators(text: string): boolean {
 		if (this.hasSelection()) return false;
 		if (!this.pasteWouldBecomeMarker(text)) return false;
-		return (this.state.lines[this.state.cursorLine] ?? "").trim().length === 0;
+		return (this.i.state.lines[this.i.state.cursorLine] ?? "").trim().length === 0;
 	}
 
 	private textWithMarkdownSeparators(text: string): string {
@@ -373,7 +376,7 @@ class SelectionEditor extends CustomEditor {
 		const cursorAfter = this.currentPos();
 		if (cursorAfter.line !== start.line || cursorAfter.col <= start.col) return;
 
-		const markerText = (this.state.lines[start.line] ?? "").slice(start.col, cursorAfter.col);
+		const markerText = (this.i.state.lines[start.line] ?? "").slice(start.col, cursorAfter.col);
 		const markerMatch = markerText.match(/^\[paste #(\d+)(?: \+\d+ lines| \d+ chars)?\]$/);
 		if (!markerMatch || Number(markerMatch[1]) !== markerId) return;
 
@@ -395,7 +398,7 @@ class SelectionEditor extends CustomEditor {
 		if (!pending) return false;
 
 		const cursor = this.currentPos();
-		const markerLine = this.state.lines[pending.markerRange.start.line] ?? "";
+		const markerLine = this.i.state.lines[pending.markerRange.start.line] ?? "";
 		const markerStillPresent =
 			pending.markerRange.start.line === pending.markerRange.end.line &&
 			markerLine.slice(pending.markerRange.start.col, pending.markerRange.end.col) === pending.markerText;
@@ -475,12 +478,8 @@ class SelectionEditor extends CustomEditor {
 		return this as unknown as EditorInternals;
 	}
 
-	private get state() {
-		return this.i.state;
-	}
-
 	private currentPos(): Pos {
-		return { line: this.state.cursorLine, col: this.state.cursorCol };
+		return { line: this.i.state.cursorLine, col: this.i.state.cursorCol };
 	}
 
 	private clonePos(pos: Pos): Pos {
@@ -493,7 +492,7 @@ class SelectionEditor extends CustomEditor {
 	}
 
 	private getCurrentRawText(): string {
-		return this.state.lines.join("\n");
+		return this.i.state.lines.join("\n");
 	}
 
 	private snapshotPasteState(): PasteStateSnapshot {
@@ -510,9 +509,9 @@ class SelectionEditor extends CustomEditor {
 
 	private snapshotState(): EditorStateSnapshot {
 		return {
-			lines: [...this.state.lines],
-			cursorLine: this.state.cursorLine,
-			cursorCol: this.state.cursorCol,
+			lines: [...this.i.state.lines],
+			cursorLine: this.i.state.cursorLine,
+			cursorCol: this.i.state.cursorCol,
 			...this.snapshotPasteState(),
 		};
 	}
@@ -520,9 +519,9 @@ class SelectionEditor extends CustomEditor {
 	private restoreState(snapshot: EditorStateSnapshot): void {
 		this.i.cancelAutocomplete();
 		this.i.jumpMode = null;
-		this.state.lines = snapshot.lines.length === 0 ? [""] : [...snapshot.lines];
-		this.state.cursorLine = Math.max(0, Math.min(snapshot.cursorLine, this.state.lines.length - 1));
-		const currentLine = this.state.lines[this.state.cursorLine] || "";
+		this.i.state.lines = snapshot.lines.length === 0 ? [""] : [...snapshot.lines];
+		this.i.state.cursorLine = Math.max(0, Math.min(snapshot.cursorLine, this.i.state.lines.length - 1));
+		const currentLine = this.i.state.lines[this.i.state.cursorLine] || "";
 		this.i.setCursorCol(Math.max(0, Math.min(snapshot.cursorCol, currentLine.length)));
 		this.restorePasteState(snapshot);
 		this.i.scrollOffset = 0;
@@ -552,8 +551,8 @@ class SelectionEditor extends CustomEditor {
 	private setPromptBufferState(buffer: PromptBufferState): void {
 		const lines = buffer.text.split("\n");
 		this.i.cancelAutocomplete();
-		this.state.lines = lines.length === 0 ? [""] : lines;
-		this.state.cursorLine = 0;
+		this.i.state.lines = lines.length === 0 ? [""] : lines;
+		this.i.state.cursorLine = 0;
 		this.i.setCursorCol(0);
 		this.restorePasteState(buffer);
 		this.i.scrollOffset = 0;
@@ -660,7 +659,7 @@ class SelectionEditor extends CustomEditor {
 		selectedText?: string,
 	): boolean {
 		if (candidates.length === 0 || this.isShowingAutocomplete() || this.hasSelection()) return false;
-		const currentLine = this.state.lines[line] ?? "";
+		const currentLine = this.i.state.lines[line] ?? "";
 		const cursor = this.currentPos();
 		if (
 			cursor.line !== line ||
@@ -681,7 +680,7 @@ class SelectionEditor extends CustomEditor {
 		const appendedText = suffix + counter;
 
 		this.i.cancelAutocomplete();
-		this.state.lines[line] = currentLine.slice(0, cursor.col) + appendedText + currentLine.slice(cursor.col);
+		this.i.state.lines[line] = currentLine.slice(0, cursor.col) + appendedText + currentLine.slice(cursor.col);
 		this.inlinePromptCompletion = {
 			line,
 			startCol,
@@ -704,7 +703,7 @@ class SelectionEditor extends CustomEditor {
 	private maybeActivateInlinePromptCompletion(continuation?: InlinePromptContinuation): void {
 		if (this.inlinePromptCompletion || this.isShowingAutocomplete() || this.hasSelection()) return;
 		const cursor = this.currentPos();
-		const currentLine = this.state.lines[cursor.line] ?? "";
+		const currentLine = this.i.state.lines[cursor.line] ?? "";
 		if (currentLine.slice(cursor.col).trim() !== "") {
 			this.inlinePromptContinuation = null;
 			return;
@@ -749,10 +748,10 @@ class SelectionEditor extends CustomEditor {
 		if (!completion) return null;
 		this.inlinePromptCompletion = null;
 
-		const line = this.state.lines[completion.line] ?? "";
+		const line = this.i.state.lines[completion.line] ?? "";
 		if (line.slice(completion.endCol - completion.appendedText.length, completion.endCol) === completion.appendedText) {
 			const suggestionStart = completion.endCol - completion.appendedText.length;
-			this.state.lines[completion.line] = line.slice(0, suggestionStart) + line.slice(completion.endCol);
+			this.i.state.lines[completion.line] = line.slice(0, suggestionStart) + line.slice(completion.endCol);
 			this.setCursor({ line: completion.line, col: suggestionStart });
 		}
 
@@ -920,21 +919,21 @@ class SelectionEditor extends CustomEditor {
 	private positionToOffset(pos: Pos): number {
 		let offset = 0;
 		for (let line = 0; line < pos.line; line++) {
-			offset += (this.state.lines[line] ?? "").length + 1;
+			offset += (this.i.state.lines[line] ?? "").length + 1;
 		}
 		return offset + pos.col;
 	}
 
 	private offsetToPosition(offset: number): Pos {
 		let remaining = Math.max(0, offset);
-		for (let line = 0; line < this.state.lines.length; line++) {
-			const length = (this.state.lines[line] ?? "").length;
+		for (let line = 0; line < this.i.state.lines.length; line++) {
+			const length = (this.i.state.lines[line] ?? "").length;
 			if (remaining <= length) return { line, col: remaining };
 			remaining -= length + 1;
 		}
 
-		const line = Math.max(0, this.state.lines.length - 1);
-		return { line, col: (this.state.lines[line] ?? "").length };
+		const line = Math.max(0, this.i.state.lines.length - 1);
+		return { line, col: (this.i.state.lines[line] ?? "").length };
 	}
 
 	private placeholderOffsets(text: string): Array<{ start: number; end: number }> {
@@ -1003,7 +1002,7 @@ class SelectionEditor extends CustomEditor {
 
 	private isInSlashAutocompleteContext(): boolean {
 		const cursor = this.currentPos();
-		const beforeCursor = (this.state.lines[cursor.line] ?? "").slice(0, cursor.col);
+		const beforeCursor = (this.i.state.lines[cursor.line] ?? "").slice(0, cursor.col);
 		return /(?:^|[ \t])\/[a-zA-Z0-9._:-]*$/.test(beforeCursor);
 	}
 
@@ -1012,19 +1011,19 @@ class SelectionEditor extends CustomEditor {
 	}
 
 	private setCursor(pos: Pos): void {
-		this.state.cursorLine = pos.line;
+		this.i.state.cursorLine = pos.line;
 		this.i.setCursorCol(pos.col);
 	}
 
 	private moveToDocumentStart(): void {
-		this.state.cursorLine = 0;
+		this.i.state.cursorLine = 0;
 		this.i.setCursorCol(0);
 	}
 
 	private moveToDocumentEnd(): void {
-		const lastLine = Math.max(0, this.state.lines.length - 1);
-		this.state.cursorLine = lastLine;
-		this.i.setCursorCol((this.state.lines[lastLine] || "").length);
+		const lastLine = Math.max(0, this.i.state.lines.length - 1);
+		this.i.state.cursorLine = lastLine;
+		this.i.setCursorCol((this.i.state.lines[lastLine] || "").length);
 	}
 
 	private selectAll(): void {
@@ -1034,7 +1033,7 @@ class SelectionEditor extends CustomEditor {
 		this.tui.requestRender();
 	}
 
-	private expandPasteMarkers(text: string): string {
+	private expandSelectionPastes(text: string): string {
 		return text.replace(PASTE_MARKER_REGEX, (marker, idText: string) => {
 			return this.i.pastes.get(Number(idText)) ?? marker;
 		});
@@ -1042,7 +1041,7 @@ class SelectionEditor extends CustomEditor {
 
 	private pruneUnusedPasteMarkers(): void {
 		const referencedIds = new Set<number>();
-		for (const line of this.state.lines) {
+		for (const line of this.i.state.lines) {
 			for (const match of line.matchAll(PASTE_MARKER_REGEX)) {
 				referencedIds.add(Number(match[1]));
 			}
@@ -1075,9 +1074,9 @@ class SelectionEditor extends CustomEditor {
 		const range = this.getSelectionRange();
 		if (!range) return null;
 
-		const lines = this.state.lines;
+		const lines = this.i.state.lines;
 		if (range.start.line === range.end.line) {
-			return this.expandPasteMarkers((lines[range.start.line] || "").slice(range.start.col, range.end.col));
+			return this.expandSelectionPastes((lines[range.start.line] || "").slice(range.start.col, range.end.col));
 		}
 
 		const parts: string[] = [];
@@ -1086,7 +1085,7 @@ class SelectionEditor extends CustomEditor {
 			parts.push(lines[line] || "");
 		}
 		parts.push((lines[range.end.line] || "").slice(0, range.end.col));
-		return this.expandPasteMarkers(parts.join("\n"));
+		return this.expandSelectionPastes(parts.join("\n"));
 	}
 
 	private copyTextToClipboard(text: string): void {
@@ -1223,7 +1222,7 @@ class SelectionEditor extends CustomEditor {
 		this.i.jumpMode = null;
 		if (pushUndo) this.i.pushUndoSnapshot();
 
-		const lines = this.state.lines;
+		const lines = this.i.state.lines;
 		if (range.start.line === range.end.line) {
 			const line = lines[range.start.line] || "";
 			lines[range.start.line] = line.slice(0, range.start.col) + line.slice(range.end.col);
@@ -1234,7 +1233,7 @@ class SelectionEditor extends CustomEditor {
 			lines.splice(range.start.line, range.end.line - range.start.line + 1, merged);
 		}
 
-		this.state.cursorLine = range.start.line;
+		this.i.state.cursorLine = range.start.line;
 		this.i.setCursorCol(range.start.col);
 		this.pruneUnusedPasteMarkers();
 		this.clearSelection();
@@ -1280,9 +1279,9 @@ class SelectionEditor extends CustomEditor {
 	}
 
 	private cutCurrentLine(): void {
-		const lineIndex = this.state.cursorLine;
-		const lines = this.state.lines;
-		const cutText = this.expandPasteMarkers(lines[lineIndex] ?? "");
+		const lineIndex = this.i.state.cursorLine;
+		const lines = this.i.state.lines;
+		const cutText = this.expandSelectionPastes(lines[lineIndex] ?? "");
 
 		this.i.cancelAutocomplete();
 		this.i.jumpMode = null;
@@ -1290,13 +1289,13 @@ class SelectionEditor extends CustomEditor {
 
 		if (lines.length <= 1) {
 			lines[0] = "";
-			this.state.cursorLine = 0;
+			this.i.state.cursorLine = 0;
 			this.i.setCursorCol(0);
 		} else {
 			lines.splice(lineIndex, 1);
-			this.state.cursorLine = Math.min(lineIndex, lines.length - 1);
-			const currentLine = lines[this.state.cursorLine] ?? "";
-			this.i.setCursorCol(Math.min(this.state.cursorCol, currentLine.length));
+			this.i.state.cursorLine = Math.min(lineIndex, lines.length - 1);
+			const currentLine = lines[this.i.state.cursorLine] ?? "";
+			this.i.setCursorCol(Math.min(this.i.state.cursorCol, currentLine.length));
 		}
 
 		this.pruneUnusedPasteMarkers();
@@ -1307,16 +1306,16 @@ class SelectionEditor extends CustomEditor {
 	}
 
 	private duplicateCurrentLineBelow(): void {
-		const lineIndex = this.state.cursorLine;
-		const line = this.state.lines[lineIndex] ?? "";
-		const targetCol = this.state.cursorCol;
+		const lineIndex = this.i.state.cursorLine;
+		const line = this.i.state.lines[lineIndex] ?? "";
+		const targetCol = this.i.state.cursorCol;
 
 		this.i.cancelAutocomplete();
 		this.i.jumpMode = null;
 		this.i.pushUndoSnapshot();
 		const duplicatedLine = this.clonePasteMarkers(line, targetCol);
-		this.state.lines.splice(lineIndex + 1, 0, duplicatedLine.text);
-		this.state.cursorLine = lineIndex + 1;
+		this.i.state.lines.splice(lineIndex + 1, 0, duplicatedLine.text);
+		this.i.state.cursorLine = lineIndex + 1;
 		this.i.setCursorCol(Math.min(duplicatedLine.cursorCol, duplicatedLine.text.length));
 		this.clearSelection();
 		this.onChange?.(this.getText());
@@ -1346,6 +1345,11 @@ class SelectionEditor extends CustomEditor {
 			addBoundary(completion.counterStartCol);
 			addBoundary(completion.endCol);
 		}
+		const refs = this.media.get(lineNumber);
+		if (refs) for (const ref of refs) {
+			addBoundary(ref.start);
+			addBoundary(ref.end);
+		}
 
 		const points = [...boundaries].sort((a, b) => a - b);
 		let result = "";
@@ -1362,6 +1366,8 @@ class SelectionEditor extends CustomEditor {
 				absoluteStart < completion.endCol
 			) {
 				result += this.inlinePromptCounterColor(part);
+			} else if (refs?.some(ref => ref.start <= absoluteStart && absoluteStart < ref.end)) {
+				result += this.highlightMedia(part);
 			} else {
 				result += part;
 			}
@@ -1441,11 +1447,21 @@ class SelectionEditor extends CustomEditor {
 		const horizontal = this.borderColor("─");
 		const selectionRange = this.getSelectionRange();
 		const emitCursorMarker = this.focused;
+		// Match whole logical lines before wrapping. Keep badges outside the editable columns.
+		this.media.clear();
+		const badges = new Set<string>();
+		this.i.state.lines.forEach((line, index) => {
+			if (!line.includes("@")) return;
+			const refs = mediaSpans(line);
+			if (refs.length) this.media.set(index, refs);
+			for (const ref of refs) badges.add(ref.badge);
+		});
 
-		if (this.i.scrollOffset > 0) {
-			const indicator = `─── ↑ ${this.i.scrollOffset} more `;
-			const remaining = width - visibleWidth(indicator);
-			result.push(this.borderColor(remaining >= 0 ? indicator + "─".repeat(remaining) : truncateToWidth(indicator, width)));
+		if (this.i.scrollOffset > 0 || badges.size) {
+			const scroll = this.i.scrollOffset > 0 ? `↑ ${this.i.scrollOffset} more ` : "";
+			const labels = badges.size ? this.highlightMedia([...badges].join("  ")) + " " : "";
+			const indicator = truncateToWidth(this.borderColor(`─── ${scroll}`) + labels, width, "");
+			result.push(indicator + horizontal.repeat(Math.max(0, width - visibleWidth(indicator))));
 		} else {
 			result.push(horizontal.repeat(width));
 		}
@@ -1453,10 +1469,10 @@ class SelectionEditor extends CustomEditor {
 		for (let visibleIndex = 0; visibleIndex < visibleVisualLines.length; visibleIndex++) {
 			const visualIndex = this.i.scrollOffset + visibleIndex;
 			const vl = visibleVisualLines[visibleIndex]!;
-			const line = this.state.lines[vl.logicalLine] || "";
+			const line = this.i.state.lines[vl.logicalLine] || "";
 			const rawText = vl.length === 0 ? "" : line.slice(vl.startCol, vl.startCol + vl.length);
 			const hasCursor = visualIndex === currentVisualLine;
-			const cursorPos = hasCursor ? Math.max(0, Math.min(rawText.length, this.state.cursorCol - vl.startCol)) : null;
+			const cursorPos = hasCursor ? Math.max(0, Math.min(rawText.length, this.i.state.cursorCol - vl.startCol)) : null;
 
 			const rendered = this.renderVisualLine(rawText, vl.logicalLine, vl.startCol, cursorPos, selectionRange, emitCursorMarker);
 			const padding = " ".repeat(Math.max(0, contentWidth - rendered.width));
@@ -1725,7 +1741,7 @@ export default function (pi: ExtensionAPI) {
 			tui.setShowHardwareCursor(true);
 			restoreCursorRender?.();
 			restoreCursorRender = keepCursorInRender(tui);
-			activeEditor = new SelectionEditor(inlinePromptCandidates, tui, theme, kb);
+			activeEditor = new SelectionEditor(inlinePromptCandidates, text => ctx.ui.theme.fg("accent", text), tui, theme, kb);
 			return activeEditor;
 		});
 		activeEditor?.restoreTransferredText(expandedTextBeforeSwap);

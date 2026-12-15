@@ -7,11 +7,10 @@ import { homedir } from "node:os";
 import { basename, extname, isAbsolute, join, resolve } from "node:path";
 import { promisify } from "node:util";
 import { Type } from "typebox";
-import { attachmentPaths } from "../_shared/media";
+import { attachmentPaths, audioTypes as MIME } from "../_shared/media";
 import { whisper } from "./local";
 import { appendDraft } from "./recording";
 
-const MIME = { wav: "audio/wav", mp3: "audio/mpeg", m4a: "audio/mp4", ogg: "audio/ogg", webm: "audio/webm" };
 const LIMIT = 15 * 1024 * 1024;
 const ENTRY = "audio-input";
 type Clip = { path: string; hash: string; format: keyof typeof MIME };

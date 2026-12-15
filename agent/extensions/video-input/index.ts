@@ -1,8 +1,8 @@
 import type { ExtensionAPI, ProviderStreamEvent } from "@earendil-works/pi-coding-agent";
 import { isAbsolute, basename } from "node:path";
 import { Type } from "typebox";
-import { attachmentPaths } from "../_shared/media";
-import { inspect, readSegment, videoFile, inlineLimit, type Media, type Segment, type Video } from "./media";
+import { attachmentPaths, videoFile } from "../_shared/media";
+import { inspect, readSegment, inlineLimit, type Media, type Segment, type Video } from "./media";
 
 const entry = "video-input";
 const tool = "read_video";

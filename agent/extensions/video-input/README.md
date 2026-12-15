@@ -3,8 +3,10 @@
 Install FFmpeg and FFprobe on the PC. Run `/reload` in Pi. Attach a trusted local recording with `@` in the editor:
 
 ```text
-Watch @"C:\Recordings\pane resize.mp4". What happens when I drag the divider at 0:12? Listen to my explanation too.
+Watch @"C:\Recordings\pane resize.mp4". What happens when I drag the divider at 0:12?
 ```
+
+Put `@` before the opening quote. The editor highlights the reference and shows 🎬 Video, 🎧 Audio or 📎 WebM above the prompt. Pi checks the file when you send the message. WebM can contain video or only audio.
 
 You can attach MP4, MOV, M4V, WebM, MKV and AVI files. Quote paths that contain spaces. Relative paths start in the session's project folder. A filename in prose does not attach a video. Audio-only WebM files use [audio input](../audio-input/README.md).
 

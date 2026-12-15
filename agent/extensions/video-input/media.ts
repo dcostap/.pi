@@ -4,14 +4,13 @@ import { realpath, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { resolve } from "node:path";
 import { promisify } from "node:util";
-import { monoWav } from "../_shared/media";
+import { monoWav, videoFile } from "../_shared/media";
 
 const run = promisify(execFile);
 export const inlineLimit = 512 * 1024 * 1024; // OpenAI Responses, after base64 encoding.
 const mediaLimit = 50 * 1024 * 1024; // One source JPEG or encoded audio URL.
 const formats = ["-protocol_whitelist", "file", "-format_whitelist", "mov,mp4,m4a,3gp,3g2,mj2,matroska,webm,avi"];
 const remote = /^[\\/]{2}/;
-export const videoFile = /\.(mp4|mov|m4v|webm|mkv|avi)$/i;
 
 async function revision(path: string) {
 	const info = await stat(path, { bigint: true });
