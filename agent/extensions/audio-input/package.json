@@ -1,0 +1,9 @@
+{
+  "name": "pi-audio-input",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "@handy-computer/recorder": "0.2.2",
+    "transcribe-cpp": "0.6.0"
+  }
+}

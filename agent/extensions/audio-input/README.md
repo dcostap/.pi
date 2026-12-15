@@ -1,36 +1,51 @@
 # Audio input
 
-Run `/reload` in an open Pi session. Paste a local recording path as the entire prompt, or use `@` to attach files:
+Run `/reload` in an open Pi session after installation.
+
+## Record
+
+Press `Ctrl+Space` in the Pi editor. A rising tone and `● Recording` indicate that Pi started recording from the default microphone. You can switch applications while you speak. Return to the same Pi session and press `Ctrl+Space` again. A falling tone indicates that recording stopped.
+
+Pi saves an MP3 and adds `@"path to recording.mp3"` to the end of your draft. It does not submit the draft. You can edit the text, record another clip, or remove the attachment. Pi stops each recording after 30 minutes. Stop recording before you close, reload, or replace the session. Otherwise, Pi discards the unfinished recording.
+
+## Send audio or text
+
+- To send the recording, submit the draft with the attachment.
+- To send only text, put `/transcribe ` before the draft and press Enter. Pi replaces each audio attachment with editable text. Review the draft before you submit it.
+- To start with text, type `/transcribe`, press `Ctrl+Space` to record, then stop and press Enter.
+- To transcribe the last recording from this session, run `/transcribe` alone.
+
+You can also use existing files:
 
 ```text
 Answer the speaker. @"C:\Notes\voice note.wav"
 Compare @first.mp3 and @second.wav
+/transcribe C:\Notes\voice note.wav
 ```
 
-Pi resolves relative paths from the session's project folder. On the command line, put text before `@`. Pi treats an argument that starts with `@` as a CLI file argument.
+Pi resolves relative paths from the session's project folder. A recording path alone also attaches that file. For CLI prompts, put text before `@` to avoid Pi's CLI file argument syntax. Each WAV, MP3, M4A, OGG or WebM file can be up to 15 MiB. Providers can have lower limits.
 
-Use WAV or MP3 for the widest support. The extension also accepts M4A, OGG and WebM. The limit is 15 MiB per file. Providers can have lower limits.
+## What leaves the PC
 
-## Which model gets the recording?
+When you submit an attachment, compatible models receive the recording. Other models receive a transcript from local Whisper Large v3 Q4_K_M. Pi checks the active model on each request. Switching models alone does not start transcription. Pi can resend audio while the attachment remains in context, including after a model switch.
 
-- Antigravity receives audio directly when `agy` reports ACP audio support. The extension never uses Antigravity for separate transcription calls.
-- For Responses, Chat Completions and Google Generative AI or Vertex, the extension checks the model's input types. Pi 1.10 lacks audio metadata, so the extension also checks OpenRouter's public model catalog. This lookup sends no recording or prompt. The extension caches the catalog for seven days.
-- For other models, including Claude, the extension sends the recording to a transcription model. The active model gets the transcript. The default transcriber is the first signed-in model in Pi's scoped list that supports the format. This can use another provider and incur charges. Without a compatible model, Pi marks the recording unavailable.
+`/transcribe` runs locally. The `transcribe` tool also runs locally, but returns its transcript to the model that called it. Neither uses a remote transcription provider. If local transcription fails, Pi reports the error. Attach the file again to retry.
 
-To select a transcriber, add `audio` to `roles` in `~/.pi/agent/model-roles.local.json`. Keep your other roles. For example:
+Pi checks native input support through model metadata, Antigravity's ACP capabilities, or OpenRouter's public model catalog. The catalog request sends no recording or prompt. Pi caches the catalog for seven days.
 
-```json
-{
-  "roles": {
-    "audio": { "provider": "openrouter", "model": "google/gemini-3.8-flash" }
-  }
-}
+Pi saves recordings under `~/.pi/agent/audio-input/recordings/` and plain text transcripts under `~/.pi/agent/audio-input/transcripts/whisper-q4/`. Pi does not delete these files automatically. Session references contain the path and SHA-256 hash, not audio bytes. Keep the originals for native replay.
+
+## Install on another PC
+
+Install Node.js, FFmpeg and FFplay. Run these commands in Git Bash from the `.pi` repository:
+
+```bash
+npm ci --prefix agent/extensions/audio-input --ignore-scripts
+mkdir -p agent/audio-input
+file=whisper-large-v3-Q4_K_M.gguf
+curl -fL "https://huggingface.co/handy-computer/whisper-large-v3-gguf/resolve/274ad1d1cf680b7ee53cc70f78461394cd3a344b/$file" -o "agent/audio-input/$file.part" &&
+echo "6fe933811cec4cd3159debc46520ecd3aac6c7e322ece2ac61fcfdab184e1fe0  agent/audio-input/$file.part" | sha256sum -c - &&
+mv "agent/audio-input/$file.part" "agent/audio-input/$file"
 ```
 
-You can also select a local model that accepts audio through a supported API. An explicit role overrides catalog discovery for transcription.
-
-## Storage and replay
-
-Pi saves a label, the local path and a file hash in the session, not the audio bytes. Keep the original file in place. The extension checks its hash before each upload. It can resend the recording on later turns or after a model switch while the message remains in context.
-
-The extension caches transcripts as plain text in `~/.pi/agent/audio-input/transcripts/`. Delete that folder and reload Pi to clear the cache. To retry a failed transcription, attach the file again.
+Each uncached transcription starts a low-priority Node.js process. `transcribe-cpp` selects an accelerator or the CPU. The process exits after transcription to release model memory. Recording alone does not load Whisper.

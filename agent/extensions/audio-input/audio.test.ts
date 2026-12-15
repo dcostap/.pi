@@ -20,18 +20,30 @@ beforeEach(() => {
 });
 afterEach(() => rmSync(dir, { recursive: true, force: true }));
 
-function setup({ entries = [] as any[], models = [codex], role = undefined as typeof router | undefined, offline = false, fail = false } = {}) {
+function setup({ entries = [] as any[], offline = false, fail = false } = {}) {
 	const handlers: Record<string, (event: any, ctx: any) => any> = {};
-	const requests: any[] = [];
+	const requests: Buffer[] = [];
 	const notices: string[] = [];
+	let draft = "";
+	let tool: any;
+	let command: any;
 	let fetches = 0;
 	const pi = {
 		on: (event: string, handler: any) => { handlers[event] = handler; },
+		registerTool: (definition: any) => { tool = definition; },
+		registerCommand: (name: string, definition: any) => { assert.equal(name, "transcribe"); command = definition; },
 		appendEntry: (customType: string, data: any) => entries.push({ type: "custom", customType, data }),
 	};
 	registerAudioInput(pi as any, {
 		dir: join(dir, "state"),
-		transcriberRole: async () => role && { provider: role.provider, model: role.id },
+		lastRecording: () => join(dir, clip),
+		transcribe: async (_state, cwd, bytes, signal) => {
+			assert.equal(cwd, dir);
+			signal.throwIfAborted();
+			requests.push(bytes);
+			if (fail) throw new Error("Whisper missing");
+			return "Buenos días, rename it.";
+		},
 		fetch: (async () => {
 			fetches++;
 			if (offline) throw new Error("offline");
@@ -39,23 +51,26 @@ function setup({ entries = [] as any[], models = [codex], role = undefined as ty
 		}) as typeof fetch,
 	});
 	const ctx = (model: typeof codex) => ({
-		model, cwd: dir, scopedModels: models.map(model => ({ model })),
+		model, cwd: dir,
 		sessionManager: { getEntries: () => entries, getBranch: () => entries },
-		ui: { notify: (message: string) => notices.push(message) },
-		modelRegistry: {
-			find: (provider: string, id: string) => [codex, router, agy, claude].find(m => m.provider === provider && m.id === id),
-			hasConfiguredAuth: () => true,
-			complete: async (target: any, context: any, options: any) => {
-				const key = target.api === "openai-completions" ? "messages" : "input";
-				const payload = { model: target.id, [key]: [{ role: "user", content: context.messages[0].content }] };
-				requests.push(await options.onPayload(payload) ?? payload);
-				return fail ? { stopReason: "error", errorMessage: "quota" } : { stopReason: "stop", content: [{ type: "text", text: "Buenos días, rename it." }] };
-			},
+		ui: {
+			notify: (message: string) => notices.push(message),
+			getEditorText: () => draft,
+			setEditorText: (text: string) => { draft = text; },
 		},
 	});
 	handlers.session_start?.({}, ctx(codex));
 	return {
 		requests, notices, entries, fetches: () => fetches,
+		command: async (args: string, initial = "") => {
+			draft = initial;
+			await command.handler(args, ctx(codex));
+			return draft;
+		},
+		tool: async (path: string, signal?: AbortSignal) => {
+			assert.equal(tool.name, "transcribe");
+			return (await tool.execute("id", { path }, signal, undefined, ctx(codex))).content[0].text;
+		},
 		input: async (text = clip) => {
 			const result = await handlers.input({ text, source: "interactive" }, ctx(codex));
 			return result?.action === "handled" ? undefined : result?.text ?? text;
@@ -98,7 +113,7 @@ test("a quoted attachment reaches only the correct Responses user message and su
 });
 
 test("Chat Completions supports multiple audio files without an OpenAI login", async () => {
-	const pi = setup({ models: [router] });
+	const pi = setup();
 	writeFileSync(join(dir, "other.mp3"), "second");
 	const content = await pi.input(`@other.mp3 and @\"${clip}\"`);
 	const payload = await pi.request(router, { model: router.id, messages: [{ role: "user", content }] });
@@ -115,7 +130,7 @@ test("Chat Completions supports multiple audio files without an OpenAI login", a
 
 test("the Google API receives inline audio, and the same model on OpenRouter accepts M4A", async () => {
 	const google = { provider: "google", id: "gemini-3.8-flash", api: "google-generative-ai" };
-	const pi = setup({ models: [google] });
+	const pi = setup();
 	writeFileSync(join(dir, "note.m4a"), audio);
 	const text = await pi.input("@note.m4a");
 	const result = await pi.request(google, { model: google.id, contents: [{ role: "user", parts: [{ text }] }] });
@@ -131,11 +146,11 @@ test("unsupported Chat formats use a transcript, not invalid input_audio", async
 	const model = { ...router, id: "nvidia/omni:free" };
 	const payload = await pi.request(model, { model: model.id, messages: [{ role: "user", content }] });
 	assert.match(payload.messages[0].content.at(-1).text, /Buenos días/);
-	assert.equal(pi.requests[0].input[0].content.at(-1).audio_url, `data:audio/ogg;base64,${data}`);
+	assert.deepEqual(pi.requests, [audio]);
 });
 
 test("Antigravity receives native ACP audio on turns and steers without a catalog lookup", async () => {
-	const pi = setup({ models: [agy], offline: true });
+	const pi = setup({ offline: true });
 	const text = await pi.input();
 	assert.equal(await pi.context(agy, text), text);
 	const prompt = [{ type: "text", text }];
@@ -145,12 +160,12 @@ test("Antigravity receives native ACP audio on turns and steers without a catalo
 	assert.equal(pi.fetches(), 0);
 });
 
-test("Claude and older ACP versions share one transcript from the configured model", async () => {
-	const pi = setup({ role: router });
+test("Claude and older ACP versions share one local transcript, including after resume", async () => {
+	const pi = setup();
 	const text = await pi.input();
 	const content = await pi.context(claude, [{ type: "text", text }]);
 	assert.match(content.at(-1).text, /Buenos días/);
-	assert.deepEqual(pi.requests[0].messages[0].content.at(-1).input_audio, { format: "wav", data });
+	assert.deepEqual(pi.requests, [audio]);
 	const result = await pi.request(agy, { supportsAudio: false, prompt: [{ type: "text", text }] });
 	assert.match(result.prompt.at(-1).text, /Buenos días/);
 	assert.equal(pi.requests.length, 1);
@@ -176,15 +191,46 @@ test("missing, empty and oversized files do not start a turn", async () => {
 	assert.equal(pi.fetches(), 0);
 });
 
-test("a failed or missing transcriber gives an explicit error and never uses an unscoped provider", async () => {
-	for (const models of [[claude, agy], [router]]) {
-		const pi = setup({ models, fail: true });
-		const text = await pi.input();
-		const content = await pi.context(claude, text);
-		// A tool loop must not keep retrying a failed paid request.
-		await pi.context(claude, text);
-		assert.equal(pi.requests.length, models.includes(router) ? 1 : 0);
-		assert.match(content, /unavailable/i);
-		assert.ok(pi.notices.length);
-	}
+test("a failed local transcriber warns once and never calls a provider", async () => {
+	const pi = setup({ fail: true });
+	const text = await pi.input();
+	assert.match(await pi.context(claude, text), /unavailable/i);
+	await pi.context(claude, text);
+	assert.equal(pi.requests.length, 1);
+	assert.equal(pi.fetches(), 0);
+	assert.match(pi.notices[0], /Whisper missing/);
+});
+
+test("Astra to Sol to Astra: transcribe lazily, then replay native audio", async () => {
+	const pi = setup();
+	const content = await pi.input();
+	const sol = { ...codex, id: "gpt-6.2-sol" };
+	const send = async (model: typeof codex) => (await pi.request(model, { model: model.id, input: [{ role: "user", content }] })).input[0].content.at(-1);
+	assert.equal((await send(codex)).type, "input_audio");
+	assert.equal(pi.requests.length, 0);
+	assert.match((await send(sol)).text, /Buenos días/);
+	assert.match((await send(sol)).text, /Buenos días/);
+	assert.equal((await send(codex)).type, "input_audio");
+	assert.deepEqual(pi.requests, [audio]);
+});
+
+test("the command and tool share Whisper without a catalog lookup, attachment or turn", async () => {
+	const pi = setup();
+	const text = "Buenos días, rename it.";
+	assert.equal(await pi.command(`Please @"${clip}" Then @"${clip}"`), `Please ${text} Then ${text}`);
+	assert.equal(await pi.command("", `Draft @"${clip}"`), `Draft ${text}`);
+	assert.equal(await pi.command(""), text);
+	assert.equal(await pi.command(clip, "New edits"), `New edits ${text}`);
+	assert.equal(await pi.tool(clip), text);
+	assert.deepEqual(pi.requests, [audio]);
+	assert.equal(pi.fetches(), 0);
+	assert.equal(pi.entries.length, 0);
+});
+
+test("the command restores a failed draft; the tool rejects non-audio and cancellation", async () => {
+	const pi = setup({ fail: true });
+	assert.equal(await pi.command(clip), `/transcribe ${clip}`);
+	await assert.rejects(() => pi.tool("secret.txt"), /Select a WAV/);
+	await assert.rejects(() => pi.tool(clip, AbortSignal.abort()), /abort/i);
+	assert.equal(pi.requests.length, 1);
 });
