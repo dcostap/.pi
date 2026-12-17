@@ -15,7 +15,14 @@ beforeAll(async () => {
     if (req.url === "/fail") { res.writeHead(403); res.end("no"); return; }
     if (req.url === "/fast") { res.setHeader("content-length", "5"); res.end("hello"); return; }
     if (req.url === "/short") { res.setHeader("content-length", "100"); res.end("short"); return; }
-    if (req.url !== "/unknown") res.setHeader("content-length", "40");
+    if (req.url === "/partial" || req.url === "/unknown") {
+      // Bun can buffer small responses. Send enough data to stream, then wait for cancellation.
+      const chunk = Buffer.alloc(64 * 1024);
+      if (req.url === "/partial") res.setHeader("content-length", 2 * chunk.length);
+      res.write(chunk);
+      return;
+    }
+    res.setHeader("content-length", "40");
     res.write("12345");
     let count = 1;
     const timer = setInterval(() => {
@@ -37,6 +44,17 @@ function start(manager: DownloadManager, name: string, route = "/fast", timeoutM
   return manager.start({ browserId: "browser-test", url: url + route, outputPath: join(root, name), timeoutMs });
 }
 
+async function waitForFirstChunk(manager: DownloadManager, job: Download) {
+  const deadline = Date.now() + 3000;
+  let pending = job;
+  while (pending.state === "running" && pending.bytes === 0 && Date.now() < deadline) {
+    pending = await manager.wait(job.id, job.browserId, 20);
+  }
+  expect(pending.state).toBe("running");
+  expect(pending.bytes).toBeGreaterThan(0);
+  return pending;
+}
+
 describe("managed downloads", () => {
   test("streams to a private partial file, then replaces the destination", async () => {
     const manager = new DownloadManager();
@@ -54,14 +72,15 @@ describe("managed downloads", () => {
     const notices: Download[] = [];
     const manager = new DownloadManager(() => {}, d => notices.push(d));
     writeFileSync(join(root, "cancel.txt"), "original");
-    const job = start(manager, "cancel.txt", "/slow");
+    const job = start(manager, "cancel.txt", "/partial");
     manager.background(job.id, job.browserId);
-    await manager.wait(job.id, job.browserId, 100);
-    expect(manager.get(job.id, job.browserId).bytes).toBeGreaterThan(0);
+    const pending = await waitForFirstChunk(manager, job);
+    expect(pending.bytes).toBeLessThan(pending.total!);
     expect(() => start(manager, "cancel.txt")).toThrow("already writes");
     const controller = new AbortController();
+    const waiting = manager.wait(job.id, job.browserId, 10000, controller.signal);
     controller.abort();
-    expect((await manager.wait(job.id, job.browserId, 10000, controller.signal)).state).toBe("running");
+    expect((await waiting).state).toBe("running");
     expect(() => manager.get(job.id, "other-browser")).toThrow("No download");
     const result = await manager.cancel(job.id, job.browserId);
     expect(result.state).toBe("cancelled");
@@ -74,7 +93,7 @@ describe("managed downloads", () => {
   test("unknown lengths omit totals and time estimates", async () => {
     const manager = new DownloadManager();
     const job = start(manager, "unknown.txt", "/unknown");
-    const pending = await manager.wait(job.id, job.browserId, 100);
+    const pending = await waitForFirstChunk(manager, job);
     expect(pending.total).toBeUndefined();
     expect(formatDownload(pending)).not.toContain("left");
     expect(formatDownload(pending)).toContain("/s");
