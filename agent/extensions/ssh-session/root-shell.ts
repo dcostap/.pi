@@ -188,7 +188,7 @@ export class RootShell {
 			pending.reject = cleanupAndReject;
 			const interrupt = (reason: string) => {
 				// An interrupt can discard the shell's completion marker. Never wait for it or reuse this PTY.
-				this.fail(new Error(`${reason}; reconnect for sudo access`));
+				this.fail(new Error(reason));
 				if (this.channel.writable) this.channel.write(Buffer.from([3]));
 				this.channel.close();
 			};
@@ -229,7 +229,7 @@ export class RootShell {
 		}
 
 		const remainder = pending.buffer.slice(endIndex + pending.endMarker.length);
-		const match = remainder.match(/^:(\d+)(?:\n|$)/u);
+		const match = remainder.match(/^:(\d+)\n/u);
 		if (!match) return;
 		this.appendOutput(pending, pending.buffer.slice(0, endIndex).replace(/\n$/u, ""));
 		const exitCode = Number(match[1]);

@@ -101,7 +101,7 @@ export default function sshSessionExtension(pi: ExtensionAPI) {
 		const existing = [...sessions.values()].find((session) =>
 			session.target.user === target.user && session.target.hostName === target.hostName && session.target.port === target.port,
 		);
-		if (existing) throw new Error(`Already connected as ${existing.id} to ${formatTargetLabel(existing.target)}; disconnect that session first`);
+		if (existing) throw new Error(`Already connected as ${existing.id} to ${formatTargetLabel(existing.target)}. Run /ssh-disconnect ${existing.id} first.`);
 		const knownFingerprints = getKnownFingerprints(target);
 
 		// A root login already runs every exec as root, so sudo adds nothing.
@@ -305,7 +305,7 @@ export default function sshSessionExtension(pi: ExtensionAPI) {
 					const command = requireCommand(params.command);
 					if (!active.rootShell) {
 						if (active.target.user === "root") throw new Error("This SSH session is logged in as root; use exec");
-						throw new Error("The user did not grant root access for this SSH session; reconnect and select unrestricted root access");
+						throw new Error(`The user did not grant root access for this SSH session. ${reconnectHint(active)}`);
 					}
 					const capture = new CommandOutputCapture("sudo-exec");
 					try {
@@ -316,11 +316,13 @@ export default function sshSessionExtension(pi: ExtensionAPI) {
 						});
 						return resultForSession(commandResult("sudo_exec", result.exitCode, capture.finish(), true));
 					} catch (error) {
+						const failure = enrichCaptureError(error, capture.finish());
 						if (active.rootShell?.isClosed) {
 							active.rootShell = undefined;
 							setStatus(ctx);
+							throw new Error(`${failure.message}\n${reconnectHint(active)}`, { cause: failure });
 						}
-						throw enrichCaptureError(error, capture.finish());
+						throw failure;
 					}
 				}
 				case "upload": {
@@ -900,6 +902,10 @@ function formatTransferDuration(milliseconds: number): string {
 
 function textResult(text: string, details: Record<string, unknown> = {}) {
 	return { content: [{ type: "text" as const, text }], details };
+}
+
+function reconnectHint(session: ActiveSession): string {
+	return `For sudo access, run /ssh-disconnect ${session.id}, then /ssh-connect ${session.target.requested} and select unrestricted root access.`;
 }
 
 function formatTargetLabel(target: ResolvedSshTarget): string {

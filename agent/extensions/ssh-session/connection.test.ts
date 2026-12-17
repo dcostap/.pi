@@ -278,6 +278,7 @@ describe("multiple SSH connections", () => {
 			expect(clients).toHaveLength(count);
 			expect(h.messages).toHaveLength(1);
 			expect(h.notices.at(-1)).toContain("Already connected as ssh-1 to dario@server");
+			expect(h.notices.at(-1)).toContain("/ssh-disconnect ssh-1");
 			await h.connect("root@server");
 			expect((await h.call({ action: "list" })).details.sessions).toHaveLength(2);
 		} finally { await h.shutdown(); }
@@ -329,6 +330,24 @@ describe("multiple SSH connections", () => {
 			expect(await h.list()).toContain("Root access: authorized until disconnect");
 		} finally { await h.shutdown(); }
 		expect(close).toHaveBeenCalledTimes(1);
+	});
+
+	test("a sudo timeout explains how to reconnect and leaves normal commands available", async () => {
+		const h = harness();
+		startRoot = async () => ({
+			isClosed: true,
+			execute: async () => { throw new Error("Privileged command timed out"); },
+		});
+		try {
+			await h.connect();
+			h.ctx.ui.select.mockResolvedValueOnce("Unrestricted root until disconnect");
+			await h.connect("server-alias2");
+			await expect(h.call({ action: "sudo_exec", session_id: "ssh-2", command: "id" }))
+				.rejects.toThrow(/timed out.*\/ssh-disconnect ssh-2.*\/ssh-connect server-alias2/s);
+			expect(await h.list("ssh-2")).toContain("Root access: not authorized");
+			const result = await h.call({ action: "exec", session_id: "ssh-2", command: "hostname" });
+			expect(result.content[0].text).toContain("\nserver-alias2\n");
+		} finally { await h.shutdown(); }
 	});
 
 	test("routes SFTP operations to the selected connection", async () => {

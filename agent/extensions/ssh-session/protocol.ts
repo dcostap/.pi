@@ -45,11 +45,13 @@ export function buildRemoteCommand(command: string, cwd: string): string {
 }
 
 export function buildRootCommand(command: string, cwd: string, beginMarker: string, endMarker: string): string {
+	// Parse the whole block before starting the child. Otherwise apt can read the status lines from the PTY.
 	return [
+		"{",
 		`printf '%s\\n' ${shellQuote(beginMarker)}`,
-		`cd -- ${shellQuote(cwd)} && /bin/sh -lc ${shellQuote(command)}`,
-		"__pi_ssh_status=$?",
-		`printf '\\n%s:%s\\n' ${shellQuote(endMarker)} "$__pi_ssh_status"`,
+		`cd -- ${shellQuote(cwd)} && /bin/sh -lc ${shellQuote(command)} </dev/null`,
+		`printf '\\n%s:%s\\n' ${shellQuote(endMarker)} "$?"`,
+		"}",
 	].join("\n") + "\n";
 }
 
