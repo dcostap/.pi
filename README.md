@@ -4,6 +4,8 @@ Clone this repository to `~/.pi`. The clone has the Pi settings and extensions. 
 
 This setup was checked with Pi 1.10.0 on Windows x64. On other platforms, check the native tools below before use.
 
+**Project trust:** This profile sets `defaultProjectTrust` to `"always"` in [agent/settings.json](agent/settings.json). Pi can load project extensions without prompting. Change it to `"ask"` before opening untrusted repositories.
+
 **For agents:** Install and configure what is missing without asking. Keep tools that already work. Prefer user-level installs and use the project's lockfiles. Verify each fix. Leave credentials out of Git. Report any sign-in or OS approval that only the user can complete.
 
 ## Base setup
@@ -17,7 +19,7 @@ This setup was checked with Pi 1.10.0 on Windows x64. On other platforms, check 
    npm ci --prefix agent/extensions/web-smart-fetch --ignore-scripts
    ```
 
-   Use `npm ls --depth=0 --prefix <extension-path>` to check an existing install. For any new local extension with a committed `package-lock.json`, use the same `npm ci` command.
+   Use `npm ls --depth=0 --prefix <extension-path>` to check an existing install. Pi supplies `web-smart-fetch`'s optional `@earendil-works/*` and `typebox` peers, so npm may list them as unmet.
 3. Finish the [audio input setup](agent/extensions/audio-input/README.md#install-on-another-pc). Install an FFmpeg build with `ffmpeg`, `ffprobe`, and `ffplay`. Download the pinned Whisper model and check its SHA-256. Do not download it again if the file is valid.
 4. Start Pi, or use `/reload` in an open session. Pi restores the packages listed in `agent/settings.json` at startup. These packages are separate from the local extensions installed in step 2.
 5. Check `pi --version`, `node --version`, `ffmpeg -version`, `ffprobe -version`, and `ffplay -version`. Check that Pi shows no extension load errors. Type `/transcr` or `/ssh-con` and check the command suggestions. Do not submit either command for this check.
@@ -35,13 +37,16 @@ At least one provider must be signed in before a Pi agent can help with setup. T
 
 Use `/login <provider>` for other providers as needed. Model lists and version checks do not prove that a sign-in works.
 
+After signing in, use `/fast-model` to choose a model for automatic session names, focused web fetches, and summaries. Check it with `/fast-model status`. If naming already failed in this session, run `/name_auto on` to retry after the next turn. Use `/name_auto off` to disable it for this session.
+
+Use `/compaction-model` if you want a separate model for compaction. Both model choices are local to this machine.
+
 ## Other tools
 
 For each feature in use, install and set up what is missing:
 
 | Feature | Setup |
 | --- | --- |
-| Model roles | Set an available signed-in model with `/fast-model` for focused web fetches and summaries. Use `/compaction-model` if you want a separate model for compaction. These settings are local. |
 | Everything search | On Windows, install and start [Everything](https://www.voidtools.com/). Enable its HTTP server on loopback only, port `5777`. Check that `http://localhost:5777/?json=1&search=&count=1` returns JSON. |
 | Browser tools | On Windows the extension finds Chrome or Edge. For another Chromium browser, give `chrome_browser` its `executablePath`. See the [browser guide](agent/extensions/chrome-cdp/README.md). |
 | SSH | Check that `ssh` and `ssh-keygen` are on `PATH`. Git for Windows includes them. The user starts each connection with `/ssh-connect`. |
