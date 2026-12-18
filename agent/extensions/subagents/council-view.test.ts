@@ -4,7 +4,11 @@ import { CouncilRoom } from "./council-room.ts";
 import { councilFooter, inspectCouncil } from "./council-view.ts";
 
 const dim = (text: string) => `\x1b[90m${text}\x1b[39m`;
-const theme = { fg: (color: string, text: string) => color === "dim" ? dim(text) : text } as any;
+const theme = {
+  fg: (color: string, text: string) => color === "dim" ? dim(text) : text,
+  style: (text: string) => text,
+  colors: new Proxy({}, { get: () => ({ kind: "rgb", r: 1, g: 2, b: 3 }) }),
+} as any;
 const markdown = () => new Proxy({}, { get: () => (s: string) => s }) as any;
 const roster = () => ({ state: "working", tool: "read — example.ts" });
 const room = () =>
@@ -12,29 +16,42 @@ const room = () =>
     { id: "Ada", name: "Ada", cursor: 0, model: "test/one", thinking: "high" },
     { id: "Bo", name: "Bo", cursor: 0, model: "test/two", thinking: "off" },
   ]);
-test("footer opens the clicked seat and does not show unpublished opening text", () => {
+test("footer seats members around the table, seals openings, and opens the clicked seat", () => {
   const r = room();
   r.post("Ada", "secret opening");
-  let seat;
+  let seat: string | undefined = "none";
   const widget = councilFooter(r, roster, theme, (id) => {
     seat = id;
   });
   const lines = widget.render(80);
   expect(lines.join("\n")).not.toContain("secret");
-  expect(lines[1]).toContain(`Ada${dim("  test/one [high]")}  working`);
-  expect(lines[2]).toContain(`Bo${dim("  test/two [off]")}`);
+  expect(lines[0]).toContain(`Ada${dim("  one [high]")}`);
+  expect(lines[1]).toContain("working");
   expect(lines[1]).toContain("read — example.ts");
-  widget.handleMouse({ type: "click", button: "left", y: 2 } as any);
+  expect(lines[2]).toContain("✉");
+  expect(lines[3]).toContain("Restore");
+  expect(lines[4]).toContain("Sealed openings · 1 of 2 in");
+  expect(lines[6]).toContain(`Bo${dim("  two [off]")}`);
+  widget.handleMouse({ type: "click", button: "left", x: 4, y: 6 } as any);
   expect(seat).toBe("Bo");
+  widget.handleMouse({ type: "click", button: "left", x: 4, y: 3 } as any);
+  expect(seat).toBeUndefined();
   r.post("Bo", "Public opening");
-  expect(widget.render(80).at(-1)).toContain(`#2 Bo${dim("  test/two [off]")}: Public opening`);
+  const talk = widget.render(80).map(stripTerminalSequences);
+  expect(talk[4]).toContain("#2 Bo  Public opening");
+  expect(talk[5]).toContain("◆");
+  expect(talk.join("\n")).not.toContain("✉");
   expect(widget.render(18).every((s) => visibleWidth(s) <= 18)).toBe(true);
+  widget.dispose();
 });
 test("footer accepts legacy seats without model details", () => {
   const r = new CouncilRoom("Old council", [{ id: "Ada", name: "Ada", cursor: 0 }]);
-  const lines = councilFooter(r, roster, theme, () => {}).render(80);
-  expect(lines[1]).toContain("Ada  working");
-  expect(lines[1]).not.toContain("undefined");
+  const widget = councilFooter(r, roster, theme, () => {});
+  const lines = widget.render(80);
+  widget.dispose();
+  expect(lines).toHaveLength(6);
+  expect(lines[0]).toContain("Ada");
+  expect(lines.join("\n")).not.toContain("undefined");
 });
 test("popup jumps from a quoted reply, holds the reader's place, and follows new posts on request", async () => {
   const r = room();

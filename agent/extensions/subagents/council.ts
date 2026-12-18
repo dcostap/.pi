@@ -118,9 +118,13 @@ export function installCouncil(pi: ExtensionAPI, host: Host) {
     const r = room!;
     ctx.ui.setWidget("council", (tui, theme) => {
       redraw = () => tui.requestRender();
-      return councilFooter(r, roster, theme, (id) => {
-        void inspect(id).catch((e) => ctx.ui.notify(String(e), "error"));
-      });
+      return councilFooter(
+        r,
+        roster,
+        theme,
+        (id) => void inspect(id).catch((e) => ctx.ui.notify(String(e), "error")),
+        redraw,
+      );
     });
   }
   function chairUpdate(r: CouncilRoom, notice: string) {
