@@ -5,6 +5,7 @@
 !.gitignore
 !.gitattributes
 !/AGENTS.md
+!/README.md
 !/package.json
 !/bun.lock
 !/test-extensions.sh
