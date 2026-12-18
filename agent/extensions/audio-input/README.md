@@ -46,7 +46,7 @@ Install Node.js and [an FFmpeg build](https://www.gyan.dev/ffmpeg/builds/) with 
 Run these commands in Git Bash from the `.pi` repository. Skip `npm ci` if the extension dependencies work. Skip the download if the installed model has the SHA-256 shown below.
 
 ```bash
-npm ci --prefix agent/extensions/audio-input --ignore-scripts
+npm ci --prefix agent/extensions/audio-input --ignore-scripts --include=optional
 mkdir -p agent/audio-input
 file=whisper-large-v3-Q4_K_M.gguf
 curl -fL "https://huggingface.co/handy-computer/whisper-large-v3-gguf/resolve/274ad1d1cf680b7ee53cc70f78461394cd3a344b/$file" -o "agent/audio-input/$file.part" &&
@@ -55,3 +55,5 @@ mv "agent/audio-input/$file.part" "agent/audio-input/$file"
 ```
 
 Each uncached transcription starts a low-priority Node.js process. `transcribe-cpp` selects an accelerator or the CPU. The process exits after transcription to release model memory. Recording alone does not load Whisper.
+
+Keep npm's optional packages enabled. They include the native recorder and Whisper binaries. On Windows, this Whisper version needs x64 Node.js.

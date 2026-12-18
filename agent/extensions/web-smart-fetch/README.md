@@ -91,10 +91,15 @@ Resource limits can also be set with:
 
 ## Install deps
 
+From `~/.pi` in Git Bash:
+
 ```bash
-cd %USERPROFILE%\.pi\agent\extensions\web-smart-fetch
-npm install
+npm ci --prefix agent/extensions/web-smart-fetch --ignore-scripts
 ```
+
+For YouTube captions, install [yt-dlp](https://github.com/yt-dlp/yt-dlp#installation) and [Deno](https://deno.com/) on `PATH`. Use an official yt-dlp executable with [EJS support](https://github.com/yt-dlp/yt-dlp/wiki/EJS). The extension calls yt-dlp without a JavaScript runtime flag, so use Deno, its default runtime.
+
+For GitHub checkouts, have Git on `PATH`. The Windows TLS fallback also uses `curl.exe`. The [configuration section](#config) covers the optional Firecrawl key.
 
 Then reload Pi:
 
