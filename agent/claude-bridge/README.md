@@ -2,6 +2,8 @@
 
 Use Pi subagents from Claude Code. Open Claude Code sessions in Pi.
 
+This is the Claude Code mod. It is separate from the `pi-claude-bridge` package that adds Claude models to Pi. See the [setup guide](../../README.md#model-bridges-and-sign-ins) for that package.
+
 ## Parts
 
 - `mod/`: the Claude Code mod `pi-bridge`.
@@ -11,15 +13,17 @@ Use Pi subagents from Claude Code. Open Claude Code sessions in Pi.
 
 ## Install
 
-The mod needs `bun` and `pi` on `PATH`.
+Install [Bun](https://bun.sh/) and [Claude Code](https://code.claude.com/docs/en/setup) if they are missing. Check that `bun`, `pi`, and `claude` are on `PATH`. Use a Claude Code version that supports `claude plugin test`.
 
-Add the mod folder to the `env` block of `~/.claude/settings.json`:
+Set `CLAUDE_CODE_PLUGIN_DIRS` in the `env` block of `~/.claude/settings.json`. Use the absolute path to this clone's `agent/claude-bridge/mod` folder. Keep the existing settings. Replace `YOUR_USER` in this Windows example:
 
 ```json
-"env": { "CLAUDE_CODE_PLUGIN_DIRS": "C:\\Users\\Dario Costa\\.pi\\agent\\claude-bridge\\mod" }
+"env": { "CLAUDE_CODE_PLUGIN_DIRS": "C:\\Users\\YOUR_USER\\.pi\\agent\\claude-bridge\\mod" }
 ```
 
-Claude Code reads the mod from this folder. Edits load in the next session.
+If `CLAUDE_CONFIG_DIR` is set, use its `settings.json` instead. Restart Claude Code to load the mod. Sign in to Claude Code on the new machine. The Pi hub also needs a signed-in Pi provider before it can run a subagent.
+
+From `~/.pi`, run `claude plugin test agent/claude-bridge/mod` to check the mod without a model request. In a standalone Claude Code session, check for `mcp__pi-bridge__subagent_list`. The mod stays inactive when Claude Code is itself running under Pi.
 
 ## Subagents
 
