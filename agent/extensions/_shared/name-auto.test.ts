@@ -145,6 +145,17 @@ test("name_auto asks to keep a name that is not temporary", async () => {
 	assert.equal(h.name, "My own name");
 });
 
+test("name_auto off stops automatic naming until on", async () => {
+	const h = harness({ replies: ['{"name": "Login bug fix", "needsRefinement": false}'] });
+	await h.command("off");
+	await h.settle();
+	assert.equal(h.requests.length, 0);
+	assert.equal(h.name, undefined);
+	await h.command("on");
+	await h.settle();
+	assert.equal(h.name, "Login bug fix");
+});
+
 test("does not rename a named session such as a subagent", async () => {
 	const h = harness({ name: "[Subagent 3] Review parser", replies: ['{"name": "Other", "needsRefinement": false}'] });
 	await h.settle();
