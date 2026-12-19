@@ -181,6 +181,25 @@ test("bash rows show one line for each command part and do not group", () => {
 	expect(lines(chat).join("\n")).toContain("output of bash");
 });
 
+test("bash handoffs show the interrupted or timed-out wait instead of a successful command", () => {
+	const { chat, tui } = setup();
+	const command = "python - <<'EOF'\nprint(1)\nEOF\nuv run compare.py";
+	const bash = tool(chat, tui, "bash", { command });
+	bash.markExecutionStarted();
+	const background = { id: "bg-1", reason: "steer", timeoutSeconds: 480 };
+	bash.updateResult({ content: [], ...ok, details: { background } });
+	tool(chat, tui, "bash", { command: "bun test" }, { ...ok, details: { background: { ...background, reason: "timeout" } } });
+	tool(chat, tui, "bash", { command: "false" }, { isError: true });
+	expect(lines(chat)[1]).toEndWith(" — still running (wait interrupted)");
+	expect(chat.render(100).map((line) => stripTerminalSequences(line).trimEnd())).toEqual([
+		"",
+		" ! bash python - <<'EOF' ⋯ 1 line — still running (wait interrupted)",
+		"        uv run compare.py",
+		" ! bash bun test — still running after 8m",
+		" ✗ bash false",
+	]);
+});
+
 test("background wait rows show the saved job title and outcome, not the wait arguments", () => {
 	const { chat, tui } = setup();
 	const args = { ids: ["bg-4"], timeout_seconds: 480 };
