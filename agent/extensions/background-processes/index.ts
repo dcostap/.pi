@@ -13,6 +13,7 @@ import {
 	formatStartResult,
 	formatWaitUpdate,
 	formatWaitResult,
+	type ProcessView,
 	processView,
 	recentListSnapshots,
 } from "./formatting.ts";
@@ -68,16 +69,22 @@ export default function backgroundProcessesExtension(pi: ExtensionAPI) {
 	let expandedWidgetId: string | undefined;
 	let shuttingDown = false;
 	const interrupts = WaitInterruptRegistry.forSession(pi);
+	const runningProcesses = () => manager?.runningCount ? manager.list().filter(snapshot => !snapshot.settled) : [];
+
+	// Anvil reads the same live list as the widget. Only the open command needs an output preview.
+	pi.events.on("background-processes:read", (request: { id: string; processes?: ProcessView[] }) => {
+		request.processes = runningProcesses().map(snapshot => processView(snapshot, { preview: snapshot.id === request.id }));
+	});
 
 	const publishManagedWork = () => {
-		const pending = manager?.list().some((snapshot) => !snapshot.settled) ?? false;
+		const pending = Boolean(manager?.runningCount);
 		pi.events.emit(MANAGED_WORK_STATE_EVENT, { source: "background-processes", pending });
 	};
 
 	const updateWidget = () => {
 		const ctx = latestContext;
 		if (!ctx || ctx.mode !== "tui" || shuttingDown) return;
-		const running = manager?.list().filter((snapshot) => !snapshot.settled) ?? [];
+		const running = runningProcesses();
 		if (!running.some((snapshot) => snapshot.id === expandedWidgetId)) expandedWidgetId = undefined;
 		ctx.ui.setWidget("background-processes", running.length > 0
 			? (tui, theme) => processWidgetComponent(running, theme, tui, {

@@ -3,6 +3,8 @@ import type { BashOperations } from "@earendil-works/pi-coding-agent";
 import { WaitInterruptRegistry } from "../_shared/wait-interrupt.ts";
 import { createForegroundBashTool, effectiveTimeoutSeconds } from "./foreground-bash.ts";
 import { BackgroundProcessManager } from "./manager.ts";
+import extension from "./index.ts";
+import { localBash } from "./test-preload.ts";
 import { BACKGROUND_NOTICE_MARKER, MAX_BLOCKING_SECONDS } from "./prompt.ts";
 
 interface Execution {
@@ -51,6 +53,37 @@ function setup() {
 }
 
 describe("foreground bash", () => {
+	test("live reads show transferred commands without claiming their completion", async () => {
+		const operations = new FakeOperations();
+		localBash.exec.mockImplementation(operations.exec.bind(operations));
+		const events = new Map(), tools = new Map(), handlers = new Map();
+		const sent: any[] = [];
+		extension({
+			events: { on: events.set.bind(events), emit() {} }, on: handlers.set.bind(handlers),
+			registerTool(tool: any) { tools.set(tool.name, tool); }, registerCommand() {}, registerMessageRenderer() {},
+			sendMessage(message: any) { sent.push(message); },
+		} as any);
+		const ctx = { cwd: "C:/work", mode: "rpc" };
+		const read = (id = "") => {
+			const request: any = { id };
+			events.get("background-processes:read")(request);
+			return request.processes;
+		};
+		try {
+			expect(read()).toEqual([]);
+			await tools.get("bash").execute("call", { command: "build", timeout: 0.02 }, undefined, undefined, ctx);
+			operations.output("build", "\x1b[32mcompiling\x1b[0m\n");
+			expect(read()[0].preview).toBeUndefined();
+			expect(read("bg-1")[0]).toMatchObject({ id: "bg-1", command: "build", cwd: ctx.cwd, status: "running", preview: "compiling" });
+			operations.complete("build");
+			await tick();
+			expect(read()).toEqual([]);
+			expect(sent.map(message => message.customType)).toEqual(["background-process-result"]);
+		} finally {
+			await handlers.get("session_shutdown")({}, ctx);
+		}
+	});
+
 	test("new calls use the active directory; running jobs keep their launch directory", async () => {
 		const { operations, manager, run, ctx } = setup();
 		ctx.cwd = "C:/worktree-one";

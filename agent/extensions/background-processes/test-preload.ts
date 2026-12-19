@@ -3,7 +3,10 @@ import { mock } from "bun:test";
 const DEFAULT_MAX_BYTES = 50 * 1024;
 const DEFAULT_MAX_LINES = 2000;
 
+export const localBash = { exec: mock() };
+
 mock.module("@earendil-works/pi-coding-agent", () => ({
+	createLocalBashOperations: () => localBash,
 	DEFAULT_MAX_BYTES,
 	DEFAULT_MAX_LINES,
 	/** Minimal stand-in with Pi's contract: run operations.exec and rethrow unknown errors unchanged. */
@@ -165,6 +168,8 @@ mock.module("@earendil-works/pi-tui", () => ({
 }));
 
 const Type = {
+	Array(items: unknown, options = {}) { return { type: "array", items, ...options }; },
+	Integer(options = {}) { return { type: "integer", ...options }; },
 	Object(properties: Record<string, unknown>, options: Record<string, unknown> = {}) { return { type: "object", properties, ...options }; },
 	Optional(schema: unknown) { return schema; },
 	String(options: Record<string, unknown> = {}) { return { type: "string", ...options }; },
