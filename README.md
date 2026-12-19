@@ -39,7 +39,9 @@ Use `/login <provider>` for other providers as needed. Model lists and version c
 
 After signing in, use `/fast-model` to choose a model for automatic session names, focused web fetches, and summaries. Check it with `/fast-model status`. If naming already failed in this session, run `/name_auto on` to retry after the next turn. Use `/name_auto off` to disable it for this session.
 
-Use `/compaction-model` if you want a separate model for compaction. Both model choices are local to this machine.
+Use `/compaction-model` to choose a machine-wide compaction model. Use `/session-compaction-model` to override it for manual and automatic compaction in just this session. The choice survives reloads and resumes, not forks or clones. Use `status` to check it, `off` to restore the global setting, or `/compact-with-model` to compact once with another model. If the session model fails, Pi cancels the compaction instead of switching models.
+
+The compaction spinner shows elapsed time and, for models selected with these commands, estimated output tokens (`↓~`). The transcript shows each recorded duration and the reported output count when available.
 
 ## Other tools
 
