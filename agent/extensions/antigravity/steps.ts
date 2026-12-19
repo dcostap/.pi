@@ -2,6 +2,7 @@ import type { ExtensionAPI, ExtensionContext, Theme } from "@earendil-works/pi-c
 import { truncateToWidth } from "@earendil-works/pi-tui";
 import { TODO_STATUS_EVENT, type TodoStatus } from "../_shared/todo-status.ts";
 import { ACTION_TOOL } from "./guide.ts";
+import { PROVIDER } from "./history.ts";
 
 // Gemini keeps a checklist with agy's native `update_steps` tool. Each call sends the full
 // list again. pi shows the newest list of the branch above the editor until every step is done.
@@ -76,7 +77,8 @@ export function registerSteps(pi: ExtensionAPI): void {
 	let shown = "";
 	let published = false;
 
-	const refresh = (ctx: ExtensionContext, steps = newestSteps(ctx)) => {
+	const refresh = (ctx: ExtensionContext, incoming?: Step[]) => {
+		const steps = ctx.model?.provider === PROVIDER ? incoming ?? newestSteps(ctx) : undefined;
 		const open = steps?.some((step) => step.state !== "done") ? steps : undefined;
 		const key = JSON.stringify(open ?? null);
 		if (key === shown) return;
@@ -104,6 +106,7 @@ export function registerSteps(pi: ExtensionAPI): void {
 		refresh(ctx);
 	});
 	pi.on("session_tree", (_event, ctx) => refresh(ctx));
+	pi.on("model_select", (_event, ctx) => refresh(ctx));
 	// pi may save the message on the branch only after this event, so read the steps from it.
 	pi.on("message_end", (event, ctx) => {
 		const steps = messageSteps(event.message as { role?: string; content?: unknown });
