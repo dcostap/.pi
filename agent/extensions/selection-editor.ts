@@ -29,8 +29,11 @@ import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs"
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
 
-import { convertToLlm, copyToClipboard, CustomEditor, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import type { AgentMessage } from "@earendil-works/pi-agent-core";
+import type { AssistantMessage, Model, Usage, UserMessage } from "@earendil-works/pi-ai";
+import { convertToLlm, copyToClipboard, CustomEditor, type ExtensionAPI, type ExtensionContext, type SessionEntry } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { keepCursorInRender } from "./_shared/cursor-render.ts";
 import { mediaSpans } from "./_shared/media.ts";
@@ -119,54 +122,103 @@ const SUGGESTION_INSTRUCTION =
 /** The suggestion worth showing, or null for empty, refusing or rambling replies. */
 export function cleanPromptSuggestion(reply: string): string | null {
 	const text = reply.trim().replace(/^"(.*)"$/s, "$1").trim();
-	if (!/[\p{L}\p{N}]/u.test(text) || /[\r\n]/.test(text) || text.length > 300) return null;
+	if (!/[\p{L}\p{N}]/u.test(text) || text.length > 300) return null;
+	// Untrusted model output goes straight to the terminal, then possibly to Pi's command parser.
+	if (/^[!\/]|[\p{Cc}\p{Cf}\p{Zl}\p{Zp}]/u.test(text)) return null;
 	if (/^\(?(nothing|none|no clear follow-up)\b/i.test(text)) return null;
 	return text;
 }
 
-/**
- * Codex's thread/sample, rebuilt: the request that produced the final answer, then that
- * answer and one instruction, on the model and session that answered. The prefix is the
- * main conversation's, so the provider serves it from the cache the turn just wrote.
- */
-async function predictNextPrompt(ctx: any, request: any[], answer: any, signal: AbortSignal): Promise<any | null> {
-	const model = ctx.modelRegistry.find(answer.provider, answer.model);
-	if (!model) return null;
-	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
-	if (!auth?.ok || signal.aborted) return null;
-	const instruction = { role: "user", content: [{ type: "text", text: SUGGESTION_INSTRUCTION }], timestamp: Date.now() };
-	return ctx.modelRegistry.complete(
-		model,
-		{ messages: [...convertToLlm([...request, answer]), instruction] },
-		{
-			apiKey: auth.apiKey,
-			headers: auth.headers,
-			reasoning: answer.thinkingLevel && answer.thinkingLevel !== "off" ? lowestThinkingLevel(model) : undefined,
-			sessionId: ctx.sessionManager.getSessionId(),
-			// One-off for claude-bridge: it answers from a copy of its Claude Code session instead of the live one.
-			...(model.provider === "claude-bridge" ? { cacheRetention: "none" } : {}),
-			signal,
-		},
-	);
+// Compare the serialized requests, not just Pi's messages. Image filtering, audio injection,
+// prompt overrides and tool/effort updates all happen after context_with_system.
+export function extendsPrompt(original: unknown, candidate: unknown): boolean {
+	if (!original || !candidate || typeof original !== "object" || typeof candidate !== "object") return false;
+	const field = "input" in original ? "input" : "messages";
+	const split = (body: Record<string, unknown>) => {
+		const { [field]: items, max_output_tokens, max_completion_tokens, max_tokens, ...settings } = body;
+		return { items, settings };
+	};
+	const a = split(original as Record<string, unknown>);
+	const b = split(candidate as Record<string, unknown>);
+	return Array.isArray(a.items) && a.items.length > 0 && Array.isArray(b.items) && b.items.length > a.items.length
+		&& isDeepStrictEqual(a.settings, b.settings) && isDeepStrictEqual(a.items, b.items.slice(0, a.items.length));
 }
 
-/**
- * Pi's cache-miss rule (core/cache-stats), which Pi applies only to its own requests:
- * the part of the previous request this one should have read from the cache.
- */
-export function suggestionCacheMiss(previous: any, reply: any, cacheReadPrice: number): { tokens: number; cost: number } | null {
-	const prompt = (usage: any) => usage.input + usage.cacheRead + usage.cacheWrite;
+const SUGGESTION_TIMEOUT_MS = 15_000;
+
+async function predictNextPrompt(ctx: ExtensionContext, request: AgentMessage[], payload: unknown, answer: AssistantMessage, signal: AbortSignal, blockImages: boolean): Promise<AssistantMessage | null> {
+	const model = ctx.modelRegistry.find(answer.provider, answer.model);
+	if (!model || signal.aborted || prompt(answer.usage) <= 0) return null;
+	const bridge = model.provider === "claude-bridge";
+	const codex = model.api === "openai-codex-responses";
+	if (!bridge && !payload) return null;
+	if (!bridge && !codex) {
+		if (model.api !== "openai-completions" && model.api !== "openai-responses") return null;
+		// Compatible endpoints need not support caching at all.
+		if (!answer.usage.cacheRead && !answer.usage.cacheWrite) return null;
+	}
+	const instruction: UserMessage = { role: "user", content: [{ type: "text", text: SUGGESTION_INSTRUCTION }], timestamp: Date.now() };
+	// The bridge resumes the checkpoint by session and answer timestamp. It needs no replay.
+	const messages = bridge ? [answer, instruction] : [...convertToLlm([...request, answer]), instruction];
+	if (blockImages && messages.some(m => (m.role === "user" || m.role === "toolResult") && Array.isArray(m.content) && m.content.some(block => block.type === "image"))) return null;
+	const level = answer.thinkingLevel;
+	const canLower = bridge || (model.compat && "supportsMidConvoEffort" in model.compat && model.compat.supportsMidConvoEffort);
+	const reasoning = !level || level === "off" ? undefined : canLower ? lowestThinkingLevel(model) : level;
+	let skipped = false;
+	const reply = await ctx.modelRegistry.streamSimple(model, { messages }, {
+		reasoning,
+		sessionId: ctx.sessionManager.getSessionId(),
+		// Keep the prompt cache key, but never borrow the real turn's WebSocket or thread.
+		transport: "sse",
+		disableContinuation: true,
+		maxRetries: 0,
+		maxTokens: 512,
+		timeoutMs: SUGGESTION_TIMEOUT_MS,
+		signal,
+		...(bridge ? { cacheRetention: "none" as const } : {
+			onPayload(candidate: unknown) {
+				if (extendsPrompt(payload, candidate)) return;
+				skipped = true;
+				throw new Error("Suggestion would change the cached prompt");
+			},
+		}),
+	}).result();
+	return skipped ? null : reply;
+}
+
+function prompt(usage: Usage): number {
+	return usage.input + usage.cacheRead + usage.cacheWrite;
+}
+
+function reportedCache(entries: readonly SessionEntry[]): boolean {
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type === "compaction" || entry.type === "branch_summary") break;
+		if (entry.type === "usage" && entry.kind === "cache_warm" && prompt(entry.usage) > 0) return true;
+		if (entry.type === "message" && entry.message.role === "assistant") {
+			const u = entry.message.usage;
+			if (u.cacheRead + u.cacheWrite > 0) return true;
+		}
+	}
+	return false;
+}
+
+/** Pi's core/cache-stats rule, before the separate transcript notice thresholds. */
+export function suggestionCacheMiss(previous: { usage: Usage; api?: string }, reply: { usage: Usage }, cacheReadPrice: number, entries: readonly SessionEntry[] = []) {
 	const usage = reply.usage;
 	const previousUsage = previous.usage;
 	if (!usage || !previousUsage || prompt(usage) <= 0) return null;
-	if (usage.cacheRead + usage.cacheWrite === 0 && previousUsage.cacheRead + previousUsage.cacheWrite === 0) return null;
+	// Codex reports reads but not writes. Even the very first pair can be a full miss.
+	const hasCache = previous.api === "openai-codex-responses" || previous.api === "claude-bridge"
+		|| usage.cacheRead + usage.cacheWrite > 0 || previousUsage.cacheRead + previousUsage.cacheWrite > 0 || reportedCache(entries);
+	if (!hasCache) return null;
 	const tokens = Math.min(prompt(previousUsage), prompt(usage)) - usage.cacheRead;
 	if (tokens <= 1024) return null;
 	const paid = usage.input + usage.cacheWrite;
 	const paidPerToken = paid > 0 ? (usage.cost.input + usage.cost.cacheWrite) / paid : 0;
 	const readPerToken = usage.cacheRead > 0 ? usage.cost.cacheRead / usage.cacheRead : cacheReadPrice / 1e6;
 	const cost = tokens * Math.max(0, paidPerToken - readPerToken);
-	return tokens >= 20_000 || cost >= 0.1 ? { tokens, cost } : null;
+	return { tokens, cost };
 }
 
 function formatTokens(tokens: number): string {
@@ -174,12 +226,22 @@ function formatTokens(tokens: number): string {
 	return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(tokens);
 }
 
-/** The notices.cacheMisses setting, which /settings saves globally. */
-function cacheMissNoticesOn(): boolean {
-	try {
-		return JSON.parse(readFileSync(join(getAgentDir(), "settings.json"), "utf8"))?.notices?.cacheMisses === true;
-	} catch {
-		return false;
+// Pi totals usage entries but its Cache Re-billed line only scans real assistant turns.
+// Store the miss alongside the usage, never as a synthetic turn or cache_warm entry.
+function recordSuggestion(pi: ExtensionAPI, ctx: ExtensionContext, answer: AssistantMessage, reply: AssistantMessage): void {
+	const { provider, model, usage } = reply;
+	const notices = pi.getSettings().notices?.cacheMisses;
+	if (reply.rawStopReason === "cached_sample_skipped") return;
+	if (!usage || prompt(usage) <= 0) {
+		if (usage) pi.appendUsage({ kind: "prompt_suggestion", provider, model, usage, note: "unknown" });
+		if (notices) ctx.ui.notify("Prompt suggestion: provider reported no prompt usage; cache hit unknown.", "warning");
+		return;
+	}
+	const miss = suggestionCacheMiss(answer, reply, ctx.modelRegistry.find(provider, model)?.cost.cacheRead ?? 0, ctx.sessionManager.getEntries());
+	pi.appendUsage({ kind: "prompt_suggestion", provider, model, usage, note: miss ? JSON.stringify(miss) : undefined });
+	if (miss && notices && (miss.tokens >= 20_000 || miss.cost >= 0.1)) {
+		const cost = miss.cost >= 0.01 ? ` (~$${miss.cost.toFixed(2)})` : "";
+		ctx.ui.notify(`Cache miss in prompt suggestion: ${formatTokens(miss.tokens)} tokens re-billed${cost}`, "warning");
 	}
 }
 
@@ -188,13 +250,13 @@ function cacheMissNoticesOn(): boolean {
  * reading the whole conversation from the cache. A null in the model's map is a level its API
  * refuses, except on claude-bridge, where the map only limits Pi's picker: Claude Code takes low.
  */
-function lowestThinkingLevel(model: any): string | undefined {
+function lowestThinkingLevel(model: Model<string>) {
 	if (model.provider === "claude-bridge") return "low";
-	return ["low", "medium", "high", "xhigh", "max"].find((level) => model.thinkingLevelMap?.[level] !== null);
+	return (["minimal", "low", "medium", "high", "xhigh", "max"] as const).find((level) => model.thinkingLevelMap?.[level] !== null);
 }
 
-function replyText(reply: any): string {
-	return reply.content.filter((block: any) => block.type === "text").map((block: any) => block.text).join("");
+function replyText(reply: AssistantMessage): string {
+	return reply.content.filter((block) => block.type === "text").map((block) => block.text).join("");
 }
 
 function parsePromptContent(filePath: string): string | null {
@@ -1854,13 +1916,37 @@ export default function (pi: ExtensionAPI) {
 	let activeEditor: SelectionEditor | null = null;
 	let restoreCursorRender: (() => void) | null = null;
 	let suggestionRun: AbortController | null = null;
+	let pendingUsage: Promise<void> | undefined;
 	// The last request of the run and the answer it produced.
-	let lastRequest: any[] | null = null;
-	let lastAnswer: any = null;
+	let lastRequest: AgentMessage[] | null = null;
+	let lastPayload: unknown;
+	let lastAnswer: AssistantMessage | null = null;
 	const cancelSuggestion = () => {
 		suggestionRun?.abort();
 		suggestionRun = null;
+		lastRequest = lastAnswer = lastPayload = null;
+		activeEditor?.setPromptSuggestion(null);
 	};
+
+	pi.registerCommand("suggestion-cache", {
+		description: "Show prompt suggestion cache misses for this session",
+		handler: async (_args, ctx) => {
+			let misses = 0, tokens = 0, cost = 0, unknown = 0;
+			for (const entry of ctx.sessionManager.getEntries()) {
+				if (entry.type !== "usage" || entry.kind !== "prompt_suggestion" || !entry.note) continue;
+				if (entry.note === "unknown") { unknown++; continue; }
+				try {
+					const miss = JSON.parse(entry.note);
+					if (!Number.isFinite(miss?.tokens) || !Number.isFinite(miss?.cost)) continue;
+					misses++;
+					tokens += miss.tokens;
+					cost += miss.cost;
+				} catch { /* Older notes need not be JSON. */ }
+			}
+			const total = `${tokens.toLocaleString()} tokens re-billed${cost ? ` (~$${cost.toFixed(3)})` : ""}`;
+			ctx.ui.notify(`Prompt suggestions: ${misses} cache ${misses === 1 ? "miss" : "misses"}, ${total}${unknown ? `, ${unknown} unknown` : ""}`, "info");
+		},
+	});
 
 	pi.on("session_start", (_event, ctx) => {
 		// The TUI accepts input before extension session_start handlers finish. Capture
@@ -1886,36 +1972,40 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	pi.on("context_with_system", (event) => {
-		lastRequest = event.messages;
+		lastRequest = activeEditor ? event.messages : null;
+		lastPayload = null;
+	});
+
+	pi.on("before_provider_request", (event) => {
+		if (lastRequest) lastPayload = event.payload;
 	});
 
 	pi.on("agent_end", (event) => {
-		const last: any = event.messages.at(-1);
+		const last = event.messages.at(-1);
 		lastAnswer = last?.role === "assistant" && last.stopReason === "stop" ? last : null;
 	});
 
 	pi.on("agent_settled", (event, ctx) => {
-		cancelSuggestion();
 		const editor = activeEditor;
 		const request = lastRequest;
+		const payload = lastPayload;
 		const answer = lastAnswer;
+		cancelSuggestion();
 		if (event.aborted || !ctx.hasUI || !editor || editor.getText() !== "" || !request || !answer) return;
 		const run = new AbortController();
 		suggestionRun = run;
-		// Best effort: a failed prediction just shows nothing.
-		void predictNextPrompt(ctx, request, answer, run.signal)
+		const signal = AbortSignal.any([run.signal, AbortSignal.timeout(SUGGESTION_TIMEOUT_MS)]);
+		pendingUsage = predictNextPrompt(ctx, request, payload, answer, signal, pi.getSettings().images?.blockImages === true)
 			.then((reply) => {
-				if (!reply) return;
-				if (reply.usage) pi.appendUsage({ kind: "prompt_suggestion", provider: reply.provider, model: reply.model, usage: reply.usage });
-				const miss = suggestionCacheMiss(answer, reply, ctx.modelRegistry.find(reply.provider, reply.model)?.cost?.cacheRead ?? 0);
-				if (miss && cacheMissNoticesOn()) {
-					const cost = miss.cost >= 0.01 ? ` (~$${miss.cost.toFixed(2)})` : "";
-					ctx.ui.notify(`Cache miss in prompt suggestion: ${formatTokens(miss.tokens)} tokens re-billed${cost}`, "warning");
-				}
+				if (!reply || editor !== activeEditor) return;
+				// Even a cancelled prediction may have paid for the prompt already.
+				recordSuggestion(pi, ctx, answer, reply);
 				const text = reply.stopReason === "stop" ? cleanPromptSuggestion(replyText(reply)) : null;
-				if (text && !run.signal.aborted && editor === activeEditor) editor.setPromptSuggestion(text);
+				if (text && !signal.aborted && editor.getText() === "") editor.setPromptSuggestion(text);
 			})
-			.catch(() => {})
+			.catch(() => {
+				if (editor === activeEditor && pi.getSettings().notices?.cacheMisses) ctx.ui.notify("Could not verify prompt suggestion usage.", "warning");
+			})
 			.finally(() => {
 				if (suggestionRun === run) suggestionRun = null;
 			});
@@ -1925,10 +2015,16 @@ export default function (pi: ExtensionAPI) {
 		cancelSuggestion();
 		activeEditor?.resetAfterSubmit();
 	});
+	pi.on("session_tree", cancelSuggestion);
+	pi.on("session_compact", cancelSuggestion);
+	pi.on("model_select", cancelSuggestion);
 
-	pi.on("session_shutdown", () => {
+	pi.on("session_shutdown", async () => {
 		cancelSuggestion();
 		restoreCursorRender?.();
 		restoreCursorRender = null;
+		// Give an interrupted provider time to flush usage to the old session, never its replacement.
+		if (pendingUsage) await Promise.race([pendingUsage, new Promise(resolve => setTimeout(resolve, 500).unref())]);
+		activeEditor = null;
 	});
 }

@@ -1,14 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { CURSOR_MARKER, getKeybindings, TuiMainScreen, visibleWidth } from "@earendil-works/pi-tui";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import selectionEditor, { cleanPromptSuggestion, suggestionCacheMiss } from "../selection-editor";
+import { streamSimple } from "@earendil-works/pi-ai/compat";
+import selectionEditor, { cleanPromptSuggestion, extendsPrompt, suggestionCacheMiss } from "../selection-editor";
 
 function prompt() {
 	const events: Record<string, Function> = {};
-	selectionEditor({ on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [] } as any);
+	selectionEditor({ on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [], registerCommand() {} } as any);
 	const tui = new TuiMainScreen({ rows: 40, columns: 100, write() {}, showCursor() {}, hideCursor() {}, stop() {} } as any);
 	let editor: any;
 	events.session_start({}, { ui: {
@@ -100,24 +98,36 @@ test("a predicted prompt shows only in the empty editor and Tab, Right or Escape
 
 test("empty, refusing or multi-line predictions are dropped", () => {
 	assert.equal(cleanPromptSuggestion(' "run the tests" '), "run the tests");
-	for (const reply of ["", " - ", "…", "Nothing.", "(none)", "fix it\nthen push", "x".repeat(301)]) {
+	for (const reply of ["", " - ", "…", "Nothing.", "(none)", "fix it\nthen push", "x".repeat(301), "!echo hi", '" !!echo hi"', "/reload", "a\x1b[2Jb", "a\u009bb", "a\u202eb", "a\u2028b"]) {
 		assert.equal(cleanPromptSuggestion(reply), null);
 	}
 });
 
-test("after a run, the same model continues the last request with the instruction", async () => {
+function usage(input: number, cacheRead: number, cacheWrite: number, inputCost = 0) {
+	return { input, cacheRead, cacheWrite, output: 0, totalTokens: input + cacheRead + cacheWrite, cost: { input: inputCost, output: 0, cacheRead: cacheRead * 1e-7, cacheWrite: 0, total: inputCost + cacheRead * 1e-7 } };
+}
+
+const claude = { provider: "claude-bridge", id: "claude-opus-5-5", cost: { cacheRead: 0.5 } };
+const codex = {
+	provider: "openai-codex", api: "openai-codex-responses", id: "gpt-6.3-astra", name: "Offline", baseUrl: "https://example.invalid",
+	cost: { input: 8, cacheRead: 0.4, cacheWrite: 10, output: 40 }, maxTokens: 8192, contextWindow: 200000, input: ["text"], reasoning: true,
+	thinkingLevelMap: { off: null, minimal: null, low: null, medium: "medium", high: "high" }, compat: { supportsMidConvoEffort: true },
+};
+
+function setup(model: any = claude) {
 	const events: Record<string, Function> = {};
-	const usage: unknown[] = [];
-	selectionEditor({ on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [], appendUsage: (u: unknown) => usage.push(u) } as any);
+	const entries: any[] = [];
+	const settings = { notices: { cacheMisses: true }, images: { blockImages: false } };
+	selectionEditor({
+		on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [], getSettings: () => settings,
+		appendUsage: (u: any) => entries.push({ type: "usage", ...u }),
+		registerCommand(name: string, command: any) { events[name] = command.handler; },
+	} as any);
 	const tui = new TuiMainScreen({ rows: 40, columns: 100, write() {}, showCursor() {}, hideCursor() {}, stop() {} } as any);
 	let editor: any;
 	const calls: any[] = [];
 	const notices: string[] = [];
-	const agentDir = mkdtempSync(join(tmpdir(), "selection-editor-"));
-	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ notices: { cacheMisses: true } }));
-	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
-	process.env.PI_CODING_AGENT_DIR = agentDir;
-	const model = { provider: "claude-bridge", id: "claude-opus-5-5", cost: { cacheRead: 0.5 } };
+	const reply = { provider: model.provider, model: model.id, stopReason: "stop", usage: usage(40_000, 0, 0, 0.2), content: [{ type: "text", text: "commit it" }] };
 	const ctx = {
 		hasUI: true,
 		ui: {
@@ -126,53 +136,191 @@ test("after a run, the same model continues the last request with the instructio
 			theme: { fg: (_: string, text: string) => text },
 			setEditorComponent(factory: Function) { editor = factory(tui, { borderColor: (text: string) => text }, getKeybindings()); },
 		},
-		sessionManager: { getSessionId: () => "live-session" },
+		sessionManager: { getSessionId: () => "live-session", getEntries: () => entries },
 		modelRegistry: {
 			find: (provider: string, id: string) => provider === model.provider && id === model.id ? model : undefined,
-			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
-			complete: async (...args: any[]) => {
+			streamSimple: (...args: any[]): any => {
 				calls.push(args);
-				return { provider: model.provider, model: model.id, stopReason: "stop", usage: { input: 40_000, cacheRead: 0, cacheWrite: 0, cost: { input: 0.2, cacheRead: 0, cacheWrite: 0 } }, content: [{ type: "text", text: "commit it" }] };
+				return { result: async () => reply };
 			},
 		},
 	};
-	try {
-		events.session_start({}, ctx);
-		const system = { role: "system", content: "", sections: { preamble: "p" }, timestamp: 1 };
-		const user = { role: "user", content: [{ type: "text", text: "fix it" }], timestamp: 2 };
-		const answer = { role: "assistant", provider: model.provider, model: model.id, thinkingLevel: "high", stopReason: "stop", usage: { input: 10, cacheRead: 39_000, cacheWrite: 900, cost: { input: 0, cacheRead: 0, cacheWrite: 0 } }, content: [{ type: "text", text: "done" }], timestamp: 3 };
-		events.context_with_system({ messages: [system, user] }, ctx);
+	events.session_start({}, ctx);
+	const system = { role: "system", content: "", sections: { preamble: "p" }, timestamp: 1 };
+	const user = { role: "user", content: [{ type: "text", text: "fix it" }], timestamp: 2 };
+	const answer = { role: "assistant", provider: model.provider, api: model.api, model: model.id, thinkingLevel: "high", providerThinkingLevel: "high", stopReason: "stop", usage: usage(10, 39_000, 900), content: [{ type: "text", text: "done" }], timestamp: 3 };
+	const messages: any[] = [system, user];
+	const run = (payload?: unknown) => {
+		events.context_with_system({ messages }, ctx);
+		if (payload) events.before_provider_request({ payload }, ctx);
 		events.agent_end({ messages: [user, answer] }, ctx);
 		events.agent_settled({ aborted: false }, ctx);
+	};
+	return { run, events, ctx, answer, messages, reply, calls, entries, notices, settings, editor, close() { events.session_shutdown(); tui.stop(); } };
+}
+
+test("the bridge only gets its checkpoint anchor and instruction; miss usage is durable", async () => {
+	const { run, events, ctx, answer, calls, entries, notices, editor, close } = setup();
+	try {
+		run();
 		await new Promise((resolve) => setTimeout(resolve, 0));
 
 		const [calledModel, context, options] = calls[0];
-		assert.equal(calledModel, model);
-		assert.deepEqual(context.messages.slice(0, 3), [system, user, answer]);
-		assert.match(context.messages[3].content[0].text, /^Predict the human user's next message/);
+		assert.equal(calledModel, claude);
+		assert.deepEqual(context.messages.slice(0, -1), [answer]);
+		assert.match(context.messages.at(-1).content[0].text, /^Predict the human user's next message/);
 		assert.equal(options.sessionId, "live-session");
 		assert.equal(options.reasoning, "low", "the lowest level the model allows, whatever the turn used");
 		assert.equal(options.cacheRetention, "none");
-		assert.equal(usage.length, 1);
+		assert.equal(options.maxTokens, 512);
+		assert.equal(options.maxRetries, 0);
+		assert.equal(options.timeoutMs, 15_000);
+		assert.equal(entries.length, 1);
 		assert.deepEqual(notices, ["warning: Cache miss in prompt suggestion: 40k tokens re-billed (~$0.18)"]);
 		assert.match(editor.render(60)[1], /commit it/);
+		await events["suggestion-cache"]("", ctx);
+		assert.match(notices[1], /1 cache miss, .*tokens re-billed.*0.180/);
 
 		events.before_agent_start({}, ctx);
 		assert.doesNotMatch(editor.render(60)[1], /commit it/);
-	} finally {
-		events.session_shutdown();
-		tui.stop();
-		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
-		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
-		rmSync(agentDir, { recursive: true, force: true });
-	}
+	} finally { close(); }
 });
 
 test("a suggestion that reads the turn's cache is no miss; one that pays for it again is", () => {
-	const usage = (input: number, cacheRead: number, cacheWrite: number, inputCost = 0) => ({ usage: { input, cacheRead, cacheWrite, cost: { input: inputCost, cacheRead: cacheRead * 1e-7, cacheWrite: 0 } } });
-	const answer = usage(10, 26_000, 800);
-	assert.equal(suggestionCacheMiss(answer, usage(2, 26_800, 110), 0.1), null);
-	assert.deepEqual(suggestionCacheMiss(answer, usage(26_900, 0, 0, 0.08), 0.1), { tokens: 26_810, cost: 26_810 * (0.08 / 26_900 - 1e-7) });
-	assert.equal(suggestionCacheMiss(answer, usage(2_000, 24_800, 110, 0.006), 0.1), null, "Pi shows neither under 20k tokens nor under $0.10");
-	assert.equal(suggestionCacheMiss(usage(30_000, 0, 0), usage(30_100, 0, 0), 0.1), null, "a provider without cache reports is no miss");
+	const answer = { usage: usage(10, 26_000, 800) };
+	assert.equal(suggestionCacheMiss(answer, { usage: usage(2, 26_800, 110) }, 0.1), null);
+	assert.deepEqual(suggestionCacheMiss(answer, { usage: usage(26_900, 0, 0, 0.08) }, 0.1), { tokens: 26_810, cost: 26_810 * (0.08 / 26_900 - 1e-7) });
+	const cold = { usage: usage(50_000, 0, 0, 0.4) };
+	assert.equal(suggestionCacheMiss({ ...cold, api: codex.api }, cold, 0.4)?.tokens, 50_000);
+	const history: any[] = [{ type: "message", message: { role: "assistant", ...answer } }];
+	assert.equal(suggestionCacheMiss(cold, cold, 0.4, history)?.tokens, 50_000);
+	history.push({ type: "compaction" });
+	assert.equal(suggestionCacheMiss(cold, cold, 0.4, history), null);
+	history.push({ type: "usage", kind: "cache_warm", usage: answer.usage });
+	assert.equal(suggestionCacheMiss(cold, cold, 0.4, history)?.tokens, 50_000);
+});
+
+test("Codex preserves prior effort changes and uses SSE with the live prompt key, never the live socket", async () => {
+	const s = setup(codex);
+	try {
+		const apiKey = `fake.${Buffer.from(JSON.stringify({ "https://api.openai.com/auth": { chatgpt_account_id: "offline" } })).toString("base64url")}.fake`;
+		s.messages.push({ ...s.answer, providerThinkingLevel: "medium" }, s.messages[1], s.answer, s.messages[1]);
+		let original: any;
+		await streamSimple(codex as any, { messages: s.messages }, {
+			apiKey, sessionId: "live-session", reasoning: "high",
+			onPayload(body) { original = body; throw new Error("offline"); },
+		}).result();
+		assert.ok(original);
+		let sent: any;
+		let result: Promise<any>;
+		s.ctx.modelRegistry.streamSimple = (model, context, options) => {
+			assert.equal(options.transport, "sse");
+			assert.equal(options.disableContinuation, true);
+			assert.equal(options.reasoning, "medium");
+			let checked: unknown;
+			const stream = streamSimple(model, context, { ...options, apiKey, onPayload(body: unknown) {
+				options.onPayload(body);
+				checked = body;
+			}, fetch: async () => {
+				sent = JSON.parse(JSON.stringify(checked));
+				const response = { id: "fake", model: codex.id, status: "completed", output: [], usage: { input_tokens: 40000, input_tokens_details: { cached_tokens: 39900 }, output_tokens: 5, total_tokens: 40005 } };
+				return new Response(`data: ${JSON.stringify({ type: "response.completed", response })}\n\n`, { headers: { "content-type": "text/event-stream" } });
+			} });
+			result = stream.result();
+			return stream;
+		};
+		s.run(original);
+		const reply = await result!;
+		assert.equal(reply.stopReason, "stop", reply.errorMessage);
+		assert.equal(sent.prompt_cache_key, "live-session");
+		assert.equal(sent.max_output_tokens, 512);
+		assert.deepEqual(sent.input.slice(0, original.input.length), JSON.parse(JSON.stringify(original.input)));
+		assert.deepEqual(sent.input.filter((m: any) => m.type === "configuration_update").map((m: any) => m.reasoning.effort), ["high", "medium"]);
+		assert.deepEqual(s.notices, []);
+
+		// A provider hook appended audio or changed the system message. No network request.
+		sent = undefined;
+		original.input[0].content = "transformed";
+		s.run(original);
+		await result!;
+		assert.equal(sent, undefined);
+	} finally { s.close(); }
+});
+
+test("unverified requests and blocked images never reach the provider", () => {
+	const s = setup(codex);
+	try {
+		s.run();
+		s.settings.images.blockImages = true;
+		s.messages[1].content.push({ type: "image", mimeType: "image/png", data: "secret" });
+		s.run({ input: [{}] });
+		assert.equal(s.calls.length, 0);
+		const body = { messages: [{ role: "user", content: "hi" }], tools: [{ name: "edit" }] };
+		const more = { ...body, messages: [...body.messages, {}] };
+		assert.ok(extendsPrompt(body, more));
+		assert.ok(!extendsPrompt(body, { ...more, tools: [] }));
+	} finally { s.close(); }
+});
+
+test("cancelled suggestions still account for paid usage but never restore stale ghost text", async () => {
+	const s = setup();
+	try {
+		s.run();
+		s.events.before_agent_start({}, s.ctx);
+		assert.ok(s.calls[0][2].signal.aborted);
+		await Bun.sleep(0);
+		assert.equal(s.entries.length, 1);
+		assert.match(s.notices[0], /Cache miss/);
+		assert.doesNotMatch(s.editor.render(60)[1], /commit it/);
+	} finally { s.close(); }
+});
+
+test("session shutdown drains an interrupted suggestion before replacing the session", async () => {
+	const s = setup();
+	try {
+		s.ctx.modelRegistry.streamSimple = (_model, _context, { signal }) => ({
+			result: () => new Promise(resolve => signal.addEventListener("abort", () => resolve({ ...s.reply, stopReason: "aborted" }))),
+		});
+		s.run();
+		await s.events.session_shutdown();
+		assert.equal(s.entries.length, 1);
+		assert.match(s.notices[0], /Cache miss/);
+	} finally { s.close(); }
+});
+
+test("thresholds and effective notice settings only mute alerts, not accounting", async () => {
+	const s = setup();
+	try {
+		s.reply.stopReason = "error";
+		s.settings.notices.cacheMisses = false;
+		s.run();
+		await Bun.sleep(0);
+		s.settings.notices.cacheMisses = true;
+		s.reply.usage = usage(2_000, 38_000, 0, 0.006);
+		s.run();
+		await Bun.sleep(0);
+		assert.equal(s.entries.length, 2);
+		assert.deepEqual(s.notices, []);
+		await s.events["suggestion-cache"]("", s.ctx);
+		assert.match(s.notices[0], /2 cache misses/);
+	} finally { s.close(); }
+});
+
+test("distinguishes a skipped checkpoint from a request with unknown usage", async () => {
+	const s = setup();
+	try {
+		s.reply.usage = usage(0, 0, 0);
+		s.reply.stopReason = "error";
+		Object.assign(s.reply, { rawStopReason: "cached_sample_skipped" });
+		s.run();
+		await Bun.sleep(0);
+		assert.deepEqual(s.notices, []);
+		assert.deepEqual(s.entries, []);
+		Object.assign(s.reply, { rawStopReason: undefined, stopReason: "aborted" });
+		s.run();
+		await Bun.sleep(0);
+		assert.match(s.notices[0], /cache hit unknown/);
+		await s.events["suggestion-cache"]("", s.ctx);
+		assert.match(s.notices[1], /1 unknown/);
+	} finally { s.close(); }
 });
