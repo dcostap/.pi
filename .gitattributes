@@ -1,5 +1,5 @@
-# Keep executable shell scripts usable under bash/MSYS on Windows.
-*.sh text eol=lf
+# Use LF on every machine. Git detects binary files.
+* text=auto eol=lf
 
-# Keep skill docs stable across machines.
-*.md text eol=lf
+# cmd.exe can misread batch files that use LF.
+*.cmd text eol=crlf
