@@ -151,7 +151,7 @@ test("after a run, the same model continues the last request with the instructio
 		assert.deepEqual(context.messages.slice(0, 3), [system, user, answer]);
 		assert.match(context.messages[3].content[0].text, /^Predict the human user's next message/);
 		assert.equal(options.sessionId, "live-session");
-		assert.equal(options.reasoning, "high");
+		assert.equal(options.reasoning, "low", "the lowest level the model allows, whatever the turn used");
 		assert.equal(options.cacheRetention, "none");
 		assert.equal(usage.length, 1);
 		assert.deepEqual(notices, ["warning: Cache miss in prompt suggestion: 40k tokens re-billed (~$0.18)"]);

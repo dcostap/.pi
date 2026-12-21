@@ -141,7 +141,7 @@ async function predictNextPrompt(ctx: any, request: any[], answer: any, signal: 
 		{
 			apiKey: auth.apiKey,
 			headers: auth.headers,
-			reasoning: answer.thinkingLevel && answer.thinkingLevel !== "off" ? answer.thinkingLevel : undefined,
+			reasoning: answer.thinkingLevel && answer.thinkingLevel !== "off" ? lowestThinkingLevel(model) : undefined,
 			sessionId: ctx.sessionManager.getSessionId(),
 			// One-off for claude-bridge: it answers from a copy of its Claude Code session instead of the live one.
 			...(model.provider === "claude-bridge" ? { cacheRetention: "none" } : {}),
@@ -181,6 +181,14 @@ function cacheMissNoticesOn(): boolean {
 	} catch {
 		return false;
 	}
+}
+
+/**
+ * Thinking is most of a suggestion's wait: Opus at high effort took ~6 s, at low ~3 s, both
+ * reading the whole conversation from the cache. A null in the model's map is a level it refuses.
+ */
+function lowestThinkingLevel(model: any): string | undefined {
+	return ["low", "medium", "high", "xhigh", "max"].find((level) => model.thinkingLevelMap?.[level] !== null);
 }
 
 function replyText(reply: any): string {
