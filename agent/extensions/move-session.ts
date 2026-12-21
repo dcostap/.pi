@@ -16,16 +16,18 @@
  *   /move-session <targetCwd>
  */
 
-import type { ExtensionAPI, ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import type { ExtensionAPI, ExtensionCommandContext, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { execFile } from "node:child_process";
 import {
+    existsSync,
     statSync,
     openSync,
     readSync,
     writeSync,
     closeSync,
     renameSync,
+    rmSync,
     unlinkSync,
 } from "node:fs";
 import { pathToFileURL } from "node:url";
@@ -36,6 +38,7 @@ import {
     isMainWorktreeTarget,
     MAIN_WORKTREE_TOKEN,
     normalizeTargetCwd,
+    withDiskCase,
 } from "./_shared/normalize-target-cwd";
 
 const TRASH_TIMEOUT_MS = 5000;
@@ -175,16 +178,20 @@ function reportTerminalDirectory(directory: string): void {
 }
 
 export default function (pi: ExtensionAPI) {
-    // From a move_session call until the run ends, no other tool may run in the old directory.
+    // From a move_session call until Pi settles, no other tool may run. Pi can run queued messages in the old
+    // directory first, while the agent already believes that it is in the new one.
     let blockOtherTools = false;
     let pendingMove: { targetCwd: string; signal?: AbortSignal } | undefined;
+    let sessionClosed = false;
     const clearMoveWait = () => {
         if (!pendingMove) return;
         pendingMove = undefined;
         pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: null });
     };
-    // Release the wait while the old session can still send events.
-    pi.on("session_shutdown", clearMoveWait);
+    pi.on("session_shutdown", () => {
+        clearMoveWait(); // Release the wait while the old session can still send events.
+        sessionClosed = true;
+    });
 
     pi.on("tool_call", async (event) => {
         if (blockOtherTools) {
@@ -192,10 +199,12 @@ export default function (pi: ExtensionAPI) {
         }
         if (event.toolName === "move_session") blockOtherTools = true;
     });
-    pi.on("agent_end", async () => {
-        blockOtherTools = false;
+    pi.on("tool_execution_end", async (event) => {
+        // A rejected move_session call, or one that another extension blocked, starts no move.
+        if (event.toolName === "move_session" && !pendingMove) blockOtherTools = false;
     });
     pi.on("agent_settled", ({ aborted }, ctx) => {
+        blockOtherTools = false;
         if (!pendingMove) return;
         if (aborted || pendingMove.signal?.aborted) {
             clearMoveWait();
@@ -207,33 +216,37 @@ export default function (pi: ExtensionAPI) {
         pi.sendUserMessage(`/move-session ${pendingMove.targetCwd}`, { expandPromptTemplates: true });
     });
 
-    const resolveTargetCwd = async (rawTargetCwd: string, cwd: string): Promise<string> => {
-        if (!isMainWorktreeTarget(rawTargetCwd)) {
-            return normalizeTargetCwd(rawTargetCwd, process.env, cwd);
-        }
-
-        const result = await pi.exec("git", ["worktree", "list", "--porcelain"], { cwd, timeout: 5000 });
+    const getMainWorktree = async (cwd: string): Promise<string> => {
+        if (!existsSync(cwd)) throw new Error(`The current directory no longer exists: ${cwd}. Use an absolute target path.`);
+        const result = await pi.exec("git", ["worktree", "list", "--porcelain"], { cwd, timeout: 15_000 });
         if (result.code !== 0) {
-            const stderr = result.stderr.trim();
-            throw new Error(stderr || `git worktree list --porcelain failed with code ${result.code}`);
+            throw new Error(result.stderr.trim() || `git worktree list --porcelain failed with code ${result.code}`);
         }
-
         return getMainWorktreeRootFromWorktreeList(result.stdout);
     };
 
-    const resolveExistingDirectory = async (rawTargetCwd: string, cwd: string): Promise<string> => {
-        const targetCwd = await resolveTargetCwd(rawTargetCwd, cwd);
-        let targetCwdStat;
+    // Check everything that can fail before Pi closes the current session. Pi exits when a switch fails after that.
+    const checkMove = async (rawTargetCwd: string, ctx: ExtensionContext): Promise<{ targetCwd: string; sourceSessionFile: string }> => {
+        let targetCwd = isMainWorktreeTarget(rawTargetCwd)
+            ? await getMainWorktree(ctx.cwd)
+            : normalizeTargetCwd(rawTargetCwd, process.env, ctx.cwd);
+        let isDirectory;
         try {
-            targetCwdStat = statSync(targetCwd);
+            isDirectory = statSync(targetCwd).isDirectory();
         } catch (error: any) {
             throw new Error(error?.code === "ENOENT" ? `Path does not exist: ${targetCwd}` : `Cannot access path: ${targetCwd}`);
         }
-        if (!targetCwdStat.isDirectory()) throw new Error(`Not a directory: ${targetCwd}`);
-        return targetCwd;
+        if (!isDirectory) throw new Error(`Not a directory: ${targetCwd}`);
+        targetCwd = withDiskCase(targetCwd);
+        if (targetCwd === withDiskCase(ctx.cwd)) throw new Error(`The session is already in ${targetCwd}`);
+        const sourceSessionFile = ctx.sessionManager.getSessionFile();
+        if (!sourceSessionFile) throw new Error("No persistent session file (maybe started with --no-session)");
+        return { targetCwd, sourceSessionFile };
     };
 
-    pi.registerTool({
+    // The parent of a managed subagent ends it when it settles, and keeps its session file path.
+    // A move would lose the subagent's work. The parent selects its directory with cwd.
+    if (!process.env.PI_SUBAGENT_CURRENT_AGENT_ID) pi.registerTool({
         name: "move_session",
         label: "Move session",
         description:
@@ -254,21 +267,12 @@ export default function (pi: ExtensionAPI) {
             }),
         }),
         async execute(_toolCallId, params, signal, _onUpdate, ctx) {
-            let targetCwd: string;
-            try {
-                targetCwd = await resolveExistingDirectory(params.path.trim(), ctx.cwd);
-                if (targetCwd === ctx.cwd) throw new Error(`The session is already in ${targetCwd}`);
-                if (!ctx.sessionManager.getSessionFile()) throw new Error("No persistent session file (maybe started with --no-session)");
-            } catch (error) {
-                blockOtherTools = false;
-                throw error;
-            }
-
+            const { targetCwd } = await checkMove(params.path, ctx);
             pendingMove = { targetCwd, signal };
             // Anvil shows Pi as working from the end of this turn until the turn in the target starts.
             pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: "the session move" });
             return {
-                content: [{ type: "text", text: `Session move to ${targetCwd} is queued. You continue in ${targetCwd}.` }],
+                content: [{ type: "text", text: `The session moves to ${targetCwd} when this turn ends. End your turn now. Pi then continues the task there.` }],
                 details: { targetCwd },
                 terminate: true,
             };
@@ -290,37 +294,30 @@ export default function (pi: ExtensionAPI) {
             }];
         },
         handler: async (args, ctx) => {
+            const continueAgent = pendingMove?.targetCwd === args.trim();
             try {
-                await moveSession(args, ctx);
+                await moveSession(args.trim(), ctx, continueAgent);
+            } catch (error: any) {
+                if (sessionClosed) throw error; // ctx and pi belong to the closed session.
+                const reason = error?.message ?? String(error);
+                ctx.ui.notify(`Session not moved: ${reason}`, "error");
+                clearMoveWait();
+                // The agent ended its turn for this move. Without a message it would stop in the middle of its task.
+                if (continueAgent) pi.sendMessage({
+                    customType: "move-session",
+                    content: `The session did not move: ${reason}\nYour working directory is still ${ctx.cwd}. Correct the problem and call move_session again, or tell the user what blocks you.`,
+                    display: true,
+                }, { triggerTurn: true });
             } finally {
-                clearMoveWait(); // Also release the wait if the move ends without a switch.
+                clearMoveWait();
             }
         },
     });
 
-    const moveSession = async (args: string, ctx: ExtensionCommandContext) => {
-        const continueAgent = pendingMove?.targetCwd === args.trim();
+    const moveSession = async (rawTargetCwd: string, ctx: ExtensionCommandContext, continueAgent: boolean) => {
         await ctx.waitForIdle();
-
-        const rawTargetCwd = args.trim();
-        if (!rawTargetCwd) {
-            ctx.ui.notify("Usage: /move-session <targetCwd>", "error");
-            return;
-        }
-
-        let targetCwd: string;
-        try {
-            targetCwd = await resolveExistingDirectory(rawTargetCwd, ctx.cwd);
-        } catch (error: any) {
-            ctx.ui.notify(error?.message ?? String(error), "error");
-            return;
-        }
-
-        const sourceSessionFile = ctx.sessionManager.getSessionFile();
-        if (!sourceSessionFile) {
-            ctx.ui.notify("No persistent session file (maybe started with --no-session)", "error");
-            return;
-        }
+        if (!rawTargetCwd) throw new Error("Usage: /move-session <targetCwd>");
+        const { targetCwd, sourceSessionFile } = await checkMove(rawTargetCwd, ctx);
 
         const branchSelectionWarning = getBranchSelectionWarning(
             sourceSessionFile,
@@ -332,20 +329,11 @@ export default function (pi: ExtensionAPI) {
             ctx.ui.notify(branchSelectionWarning, "warning");
         }
 
-        let destSessionFile: string | undefined;
-        try {
-            // Keep the session ID: providers key their prompt cache on it. IDs are unique per directory.
-            const sessionId = ctx.sessionManager.getSessionId();
-            const id = SessionManager.findById(targetCwd, sessionId) ? undefined : sessionId;
-            destSessionFile = SessionManager.forkFrom(sourceSessionFile, targetCwd, undefined, { id }).getSessionFile();
-        } catch (error: any) {
-            ctx.ui.notify(`Failed to move session: ${error?.message ?? String(error)}`, "error");
-            return;
-        }
-        if (!destSessionFile) {
-            ctx.ui.notify("Internal error: forkFrom() produced no session file", "error");
-            return;
-        }
+        // Keep the session ID: providers key their prompt cache on it. IDs are unique per directory.
+        const sessionId = ctx.sessionManager.getSessionId();
+        const id = SessionManager.findById(targetCwd, sessionId) ? undefined : sessionId;
+        const destSessionFile = SessionManager.forkFrom(sourceSessionFile, targetCwd, undefined, { id }).getSessionFile();
+        if (!destSessionFile) throw new Error("forkFrom() produced no session file");
 
         // We intend to move/replace the original session, so avoid leaving
         // a parentSession pointer that may dangle after trashing the source.
@@ -365,20 +353,26 @@ export default function (pi: ExtensionAPI) {
         const move = { source: sourceSessionFile, destination: destSessionFile, state: new Map<string, string>() };
         host[key] = move;
         try {
-            await ctx.switchSession(destSessionFile, {
+            const { cancelled } = await ctx.switchSession(destSessionFile, {
                 // Runs only after a successful switch, before the agent continues.
                 withSession: async (next) => {
                     delete host[key];
                     void trashFileBestEffort(sourceSessionFile);
-                    reportTerminalDirectory(targetCwd);
+                    // Pi can offer another directory if the target disappears during the switch.
+                    reportTerminalDirectory(next.cwd);
                     if (!continueAgent) return;
                     await next.sendMessage({
                         customType: "move-session",
-                        content: `The session moved to ${targetCwd}. Your working directory is now ${targetCwd}. Continue the task there.`,
+                        content: `The session moved to ${next.cwd}. Your working directory is now ${next.cwd}. Continue the task there.`,
                         display: true,
                     }, { triggerTurn: true });
                 },
             });
+            if (cancelled) {
+                // The session continues in its old file. A leftover copy would cost a later move the session ID.
+                rmSync(destSessionFile, { force: true });
+                throw new Error("the switch was cancelled");
+            }
         } finally {
             if (host[key] === move) delete host[key];
         }

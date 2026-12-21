@@ -1,3 +1,5 @@
+import { realpathSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { resolve } from "node:path";
 
 export const MAIN_WORKTREE_TOKEN = "$main-worktree";
@@ -30,13 +32,27 @@ export function normalizeTargetCwd(
     env: NodeJS.ProcessEnv = process.env,
     cwd: string = process.cwd(),
 ): string {
-    let targetCwd = rawTargetCwd;
-    if (/^~(?=$|\/)/.test(rawTargetCwd)) {
+    let targetCwd = rawTargetCwd.trim().replace(/^(["'])(.*)\1$/, "$2");
+    if (process.platform === "win32") {
+        // Agents copy these paths from Git Bash: /c/dev/x and /tmp/x.
+        targetCwd = targetCwd.replace(/^\/([a-z])(?=\/|$)/i, "$1:/").replace(/^\/tmp(?=\/|$)/, () => tmpdir());
+    }
+    if (/^~(?=$|[\\/])/.test(targetCwd)) {
         const home = env.HOME || env.USERPROFILE;
         if (!home) {
             throw new Error("Cannot expand '~': $HOME is not set");
         }
-        targetCwd = rawTargetCwd.replace(/^~(?=$|\/)/, home);
+        targetCwd = home + targetCwd.slice(1);
     }
     return resolve(cwd, targetCwd);
+}
+
+/** Use the letter case on disk. Pi would otherwise store sessions of one Windows directory in two places. Links stay unresolved. */
+export function withDiskCase(directory: string): string {
+    try {
+        const real = realpathSync.native(directory);
+        return real.toLowerCase() === directory.toLowerCase() ? real : directory;
+    } catch {
+        return directory;
+    }
 }
