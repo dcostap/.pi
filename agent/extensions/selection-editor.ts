@@ -185,9 +185,11 @@ function cacheMissNoticesOn(): boolean {
 
 /**
  * Thinking is most of a suggestion's wait: Opus at high effort took ~6 s, at low ~3 s, both
- * reading the whole conversation from the cache. A null in the model's map is a level it refuses.
+ * reading the whole conversation from the cache. A null in the model's map is a level its API
+ * refuses, except on claude-bridge, where the map only limits Pi's picker: Claude Code takes low.
  */
 function lowestThinkingLevel(model: any): string | undefined {
+	if (model.provider === "claude-bridge") return "low";
 	return ["low", "medium", "high", "xhigh", "max"].find((level) => model.thinkingLevelMap?.[level] !== null);
 }
 
