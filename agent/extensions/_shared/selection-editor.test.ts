@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "bun:test";
 import { CURSOR_MARKER, getKeybindings, TuiMainScreen, visibleWidth } from "@earendil-works/pi-tui";
-import selectionEditor, { cleanPromptSuggestion } from "../selection-editor";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import selectionEditor, { cleanPromptSuggestion, suggestionCacheMiss } from "../selection-editor";
 
 function prompt() {
 	const events: Record<string, Function> = {};
@@ -109,11 +112,17 @@ test("after a run, the same model continues the last request with the instructio
 	const tui = new TuiMainScreen({ rows: 40, columns: 100, write() {}, showCursor() {}, hideCursor() {}, stop() {} } as any);
 	let editor: any;
 	const calls: any[] = [];
-	const model = { provider: "claude-bridge", id: "claude-opus-5-5" };
+	const notices: string[] = [];
+	const agentDir = mkdtempSync(join(tmpdir(), "selection-editor-"));
+	writeFileSync(join(agentDir, "settings.json"), JSON.stringify({ notices: { cacheMisses: true } }));
+	const previousAgentDir = process.env.PI_CODING_AGENT_DIR;
+	process.env.PI_CODING_AGENT_DIR = agentDir;
+	const model = { provider: "claude-bridge", id: "claude-opus-5-5", cost: { cacheRead: 0.5 } };
 	const ctx = {
 		hasUI: true,
 		ui: {
 			getEditorText: () => "",
+			notify: (message: string, level: string) => notices.push(`${level}: ${message}`),
 			theme: { fg: (_: string, text: string) => text },
 			setEditorComponent(factory: Function) { editor = factory(tui, { borderColor: (text: string) => text }, getKeybindings()); },
 		},
@@ -123,7 +132,7 @@ test("after a run, the same model continues the last request with the instructio
 			getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "key" }),
 			complete: async (...args: any[]) => {
 				calls.push(args);
-				return { provider: model.provider, model: model.id, stopReason: "stop", usage: { input: 1 }, content: [{ type: "text", text: "commit it" }] };
+				return { provider: model.provider, model: model.id, stopReason: "stop", usage: { input: 40_000, cacheRead: 0, cacheWrite: 0, cost: { input: 0.2, cacheRead: 0, cacheWrite: 0 } }, content: [{ type: "text", text: "commit it" }] };
 			},
 		},
 	};
@@ -131,7 +140,7 @@ test("after a run, the same model continues the last request with the instructio
 		events.session_start({}, ctx);
 		const system = { role: "system", content: "", sections: { preamble: "p" }, timestamp: 1 };
 		const user = { role: "user", content: [{ type: "text", text: "fix it" }], timestamp: 2 };
-		const answer = { role: "assistant", provider: model.provider, model: model.id, thinkingLevel: "high", stopReason: "stop", content: [{ type: "text", text: "done" }], timestamp: 3 };
+		const answer = { role: "assistant", provider: model.provider, model: model.id, thinkingLevel: "high", stopReason: "stop", usage: { input: 10, cacheRead: 39_000, cacheWrite: 900, cost: { input: 0, cacheRead: 0, cacheWrite: 0 } }, content: [{ type: "text", text: "done" }], timestamp: 3 };
 		events.context_with_system({ messages: [system, user] }, ctx);
 		events.agent_end({ messages: [user, answer] }, ctx);
 		events.agent_settled({ aborted: false }, ctx);
@@ -145,9 +154,25 @@ test("after a run, the same model continues the last request with the instructio
 		assert.equal(options.reasoning, "high");
 		assert.equal(options.cacheRetention, "none");
 		assert.equal(usage.length, 1);
+		assert.deepEqual(notices, ["warning: Cache miss in prompt suggestion: 40k tokens re-billed (~$0.18)"]);
 		assert.match(editor.render(60)[1], /commit it/);
 
 		events.before_agent_start({}, ctx);
 		assert.doesNotMatch(editor.render(60)[1], /commit it/);
-	} finally { events.session_shutdown(); tui.stop(); }
+	} finally {
+		events.session_shutdown();
+		tui.stop();
+		if (previousAgentDir === undefined) delete process.env.PI_CODING_AGENT_DIR;
+		else process.env.PI_CODING_AGENT_DIR = previousAgentDir;
+		rmSync(agentDir, { recursive: true, force: true });
+	}
+});
+
+test("a suggestion that reads the turn's cache is no miss; one that pays for it again is", () => {
+	const usage = (input: number, cacheRead: number, cacheWrite: number, inputCost = 0) => ({ usage: { input, cacheRead, cacheWrite, cost: { input: inputCost, cacheRead: cacheRead * 1e-7, cacheWrite: 0 } } });
+	const answer = usage(10, 26_000, 800);
+	assert.equal(suggestionCacheMiss(answer, usage(2, 26_800, 110), 0.1), null);
+	assert.deepEqual(suggestionCacheMiss(answer, usage(26_900, 0, 0, 0.08), 0.1), { tokens: 26_810, cost: 26_810 * (0.08 / 26_900 - 1e-7) });
+	assert.equal(suggestionCacheMiss(answer, usage(2_000, 24_800, 110, 0.006), 0.1), null, "Pi shows neither under 20k tokens nor under $0.10");
+	assert.equal(suggestionCacheMiss(usage(30_000, 0, 0), usage(30_100, 0, 0), 0.1), null, "a provider without cache reports is no miss");
 });

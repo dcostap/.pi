@@ -30,7 +30,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import { convertToLlm, copyToClipboard, CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, copyToClipboard, CustomEditor, getAgentDir, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { keepCursorInRender } from "./_shared/cursor-render.ts";
 import { mediaSpans } from "./_shared/media.ts";
@@ -148,6 +148,39 @@ async function predictNextPrompt(ctx: any, request: any[], answer: any, signal: 
 			signal,
 		},
 	);
+}
+
+/**
+ * Pi's cache-miss rule (core/cache-stats), which Pi applies only to its own requests:
+ * the part of the previous request this one should have read from the cache.
+ */
+export function suggestionCacheMiss(previous: any, reply: any, cacheReadPrice: number): { tokens: number; cost: number } | null {
+	const prompt = (usage: any) => usage.input + usage.cacheRead + usage.cacheWrite;
+	const usage = reply.usage;
+	const previousUsage = previous.usage;
+	if (!usage || !previousUsage || prompt(usage) <= 0) return null;
+	if (usage.cacheRead + usage.cacheWrite === 0 && previousUsage.cacheRead + previousUsage.cacheWrite === 0) return null;
+	const tokens = Math.min(prompt(previousUsage), prompt(usage)) - usage.cacheRead;
+	if (tokens <= 1024) return null;
+	const paid = usage.input + usage.cacheWrite;
+	const paidPerToken = paid > 0 ? (usage.cost.input + usage.cost.cacheWrite) / paid : 0;
+	const readPerToken = usage.cacheRead > 0 ? usage.cost.cacheRead / usage.cacheRead : cacheReadPrice / 1e6;
+	const cost = tokens * Math.max(0, paidPerToken - readPerToken);
+	return tokens >= 20_000 || cost >= 0.1 ? { tokens, cost } : null;
+}
+
+function formatTokens(tokens: number): string {
+	if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(1)}M`;
+	return tokens >= 1_000 ? `${Math.round(tokens / 1_000)}k` : String(tokens);
+}
+
+/** The notices.cacheMisses setting, which /settings saves globally. */
+function cacheMissNoticesOn(): boolean {
+	try {
+		return JSON.parse(readFileSync(join(getAgentDir(), "settings.json"), "utf8"))?.notices?.cacheMisses === true;
+	} catch {
+		return false;
+	}
 }
 
 function replyText(reply: any): string {
@@ -1864,6 +1897,11 @@ export default function (pi: ExtensionAPI) {
 			.then((reply) => {
 				if (!reply) return;
 				if (reply.usage) pi.appendUsage({ kind: "prompt_suggestion", provider: reply.provider, model: reply.model, usage: reply.usage });
+				const miss = suggestionCacheMiss(answer, reply, ctx.modelRegistry.find(reply.provider, reply.model)?.cost?.cacheRead ?? 0);
+				if (miss && cacheMissNoticesOn()) {
+					const cost = miss.cost >= 0.01 ? ` (~$${miss.cost.toFixed(2)})` : "";
+					ctx.ui.notify(`Cache miss in prompt suggestion: ${formatTokens(miss.tokens)} tokens re-billed${cost}`, "warning");
+				}
 				const text = reply.stopReason === "stop" ? cleanPromptSuggestion(replyText(reply)) : null;
 				if (text && !run.signal.aborted && editor === activeEditor) editor.setPromptSuggestion(text);
 			})
