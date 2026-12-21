@@ -96,7 +96,7 @@ test("startup shows cached usage before the background request completes", async
   const originalFetch = globalThis.fetch;
   const { handlers, statuses, usage, ctx } = codexFixture();
   const cache = path.join(dir, "openai-codex-usage-cache.json");
-  const checkedAt = Date.now() - 60_000;
+  const checkedAt = Date.now() - 180_000;
   const sessionResetAt = Date.now() + 3600000;
   fs.writeFileSync(cache, JSON.stringify({
     attemptedAt: checkedAt,
@@ -146,7 +146,10 @@ test("shutdown cancels a pending startup request without restoring the footer", 
     expect(aborted).toBe(true);
     expect(statuses.length).toBe(count);
     expect(statuses.at(-1)).toBeUndefined();
-    expect(fs.existsSync(path.join(dir, "openai-codex-usage-cache.json"))).toBe(false);
+    // The cancelled session gives up its claim, so the next session can send the request.
+    const saved = JSON.parse(fs.readFileSync(path.join(dir, "openai-codex-usage-cache.json"), "utf8"));
+    expect(saved.attemptedAt).toBe(0);
+    expect(saved.data.usage).toBeUndefined();
   } finally {
     await handlers.get("session_shutdown")({}, ctx);
     globalThis.fetch = originalFetch;
@@ -179,6 +182,44 @@ test("startup ignores another account's cache and expired quota windows", async 
     await Bun.sleep(5);
   } finally {
     await handlers.get("session_shutdown")({}, ctx);
+    globalThis.fetch = originalFetch;
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("Codex sessions share one request per interval, also after an error", async () => {
+  const originalFetch = globalThis.fetch;
+  const sessions = Array.from({ length: 20 }, codexFixture);
+  const cache = path.join(dir, "openai-codex-usage-cache.json");
+  let requests = 0;
+  let fail = false;
+  globalThis.fetch = (async () => {
+    requests++;
+    await Bun.sleep(5);
+    if (fail) return new Response("", { status: 429 });
+    return new Response(JSON.stringify({ rate_limit: { primary_window: { used_percent: 91 } }, rate_limit_reset_credits: { available_count: 0 } }));
+  }) as any;
+  const startAll = async () => {
+    for (const { handlers, ctx } of sessions) handlers.get("session_start")({}, ctx);
+    await Bun.sleep(50);
+  };
+  const expire = () => {
+    const snapshot = JSON.parse(fs.readFileSync(cache, "utf8"));
+    fs.writeFileSync(cache, JSON.stringify({ ...snapshot, attemptedAt: Date.now() - 121_000 }));
+  };
+  try {
+    await startAll();
+    expect(requests).toBe(1);
+    await startAll();
+    expect(requests).toBe(1);
+    for (const { statuses } of sessions) expect(statuses.at(-1)).toContain("91%");
+    fail = true;
+    expire();
+    await startAll();
+    expect(requests).toBe(2);
+    expect(sessions.at(-1)!.statuses.at(-1)).toContain("91%");
+  } finally {
+    for (const { handlers, ctx } of sessions) await handlers.get("session_shutdown")({}, ctx);
     globalThis.fetch = originalFetch;
     fs.rmSync(dir, { recursive: true, force: true });
   }

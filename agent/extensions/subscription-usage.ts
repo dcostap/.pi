@@ -17,10 +17,12 @@ import {
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { createHash, randomUUID } from "node:crypto";
-import { readUsageSnapshot, sharedClaudeUsage } from "./_shared/claude-usage-cache.js";
+import { createHash } from "node:crypto";
+import { readUsageSnapshot, saveUsageSnapshot, sharedClaudeUsage } from "./_shared/usage-cache.js";
 
-const POLL_INTERVAL_MS = 2 * 60 * 1000;
+// Each Pi session checks the shared cache often. All sessions together send one Codex request per interval.
+const CODEX_CHECK_INTERVAL_MS = 30 * 1000;
+const CODEX_REQUEST_INTERVAL_MS = 2 * 60 * 1000;
 const LOG_SNAPSHOT_INTERVAL_MS = 15 * 60 * 1000;
 const STATUS_KEY = "subscription-usage";
 const SHOW_THRESHOLD = 80;
@@ -36,6 +38,7 @@ const SECONDARY_CODEX_PROVIDER_ID = "openai-codex-secondary" as const;
 const CLAUDE_BRIDGE_PROVIDER_ID = "claude-bridge" as const;
 type OAuthProviderId = typeof PRIMARY_CODEX_PROVIDER_ID | typeof SECONDARY_CODEX_PROVIDER_ID;
 type ProviderKey = OAuthProviderId | typeof CLAUDE_BRIDGE_PROVIDER_ID;
+type CodexUsageCache = { identity: string; usage?: UsageData };
 
 interface StoredOAuthCredentials {
   access?: string;
@@ -233,36 +236,29 @@ function refreshCountdowns(data: UsageData): UsageData {
   return refreshed;
 }
 
+function codexUsageCacheFile(providerId: OAuthProviderId): string {
+  return path.join(AGENT_DIR, `${providerId}-usage-cache.json`);
+}
+
 function readCachedUsage(providerId: ProviderKey): UsageData | null {
   try {
     let snapshot;
     if (providerId === CLAUDE_BRIDGE_PROVIDER_ID) {
       snapshot = readUsageSnapshot<UsageData>(CLAUDE_USAGE_CACHE);
     } else {
-      const cached = readUsageSnapshot<{ identity: string; usage: UsageData }>(path.join(AGENT_DIR, `${providerId}-usage-cache.json`));
+      const cached = readUsageSnapshot<CodexUsageCache>(codexUsageCacheFile(providerId));
       const identity = usageCacheIdentity(providerId);
       if (!identity || cached?.data?.identity !== identity) return null;
       snapshot = { attemptedAt: cached.attemptedAt, data: cached.data.usage };
     }
     const maxAge = providerId === CLAUDE_BRIDGE_PROVIDER_ID ? 60 * 60 * 1000 : USAGE_CACHE_MAX_AGE_MS;
-    if (!snapshot?.data || snapshot.data.error || Date.now() - snapshot.attemptedAt > maxAge) return null;
-    return refreshCountdowns({ ...snapshot.data, checkedAt: snapshot.data.checkedAt ?? snapshot.attemptedAt });
+    if (!snapshot?.data || snapshot.data.error) return null;
+    // A failed request updates attemptedAt but keeps the older data.
+    const checkedAt = snapshot.data.checkedAt ?? snapshot.attemptedAt;
+    if (Date.now() - checkedAt > maxAge) return null;
+    return refreshCountdowns({ ...snapshot.data, checkedAt });
   } catch {
     return null;
-  }
-}
-
-function saveCachedUsage(providerId: OAuthProviderId, identity: string, data: UsageData): void {
-  if (data.error) return;
-  const file = path.join(AGENT_DIR, `${providerId}-usage-cache.json`);
-  const temporary = `${file}.${randomUUID()}.tmp`;
-  try {
-    fs.writeFileSync(temporary, JSON.stringify({ attemptedAt: Date.now(), data: { identity, usage: data } }), { mode: 0o600 });
-    fs.renameSync(temporary, file);
-  } catch {
-    // Cache failures must not stop usage updates.
-  } finally {
-    try { fs.rmSync(temporary, { force: true }); } catch {}
   }
 }
 
@@ -1148,9 +1144,24 @@ export default function (pi: ExtensionAPI) {
     signal?.throwIfAborted();
     if (!auth.access) return { session: 0, weekly: 0, error: auth.error ?? "missing access token (try /login again)" };
     const identity = createHash("sha256").update(auth.access).digest("hex");
+    const file = codexUsageCacheFile(providerId);
+    const snapshot = readUsageSnapshot<CodexUsageCache>(file);
+    const previous = snapshot?.data?.identity === identity ? snapshot : undefined;
+    if (!manual && previous && Date.now() - previous.attemptedAt < CODEX_REQUEST_INTERVAL_MS) {
+      return readCachedUsage(providerId) ?? { error: "Codex usage is not available yet. Another Pi session requested it." };
+    }
+    const save = (value: Parameters<typeof saveUsageSnapshot<CodexUsageCache>>[1]) => {
+      try { saveUsageSnapshot(file, value); } catch {} // Cache failures must not stop usage updates.
+    };
+    // Claim the interval before the request, so other sessions do not send the same one. The claim expires by itself.
+    save({ attemptedAt: Date.now(), data: { identity, usage: previous?.data?.usage } });
     const data = await fetchCodexUsage(auth.access, { signal });
-    signal?.throwIfAborted();
-    saveCachedUsage(providerId, identity, data);
+    if (signal?.aborted) {
+      // This session closed. Let another session send the request.
+      save({ attemptedAt: 0, data: { identity, usage: previous?.data?.usage } });
+      signal.throwIfAborted();
+    }
+    if (!data.error) save({ attemptedAt: Date.now(), data: { identity, usage: data } });
     return data;
   }
 
@@ -1167,7 +1178,7 @@ export default function (pi: ExtensionAPI) {
       return;
     }
 
-    const usage = await fetchUsage(providerId, false, controller.signal);
+    const usage = await fetchUsage(providerId, reason === "usage_reset", controller.signal);
 
     // A model switch may have happened while the request was in flight.
     if (controller !== sessionController || controller.signal.aborted || state.activeProvider !== providerId) return;
@@ -1212,7 +1223,7 @@ export default function (pi: ExtensionAPI) {
     if (pollTimer) clearInterval(pollTimer);
     pollTimer = setInterval(() => {
       if (state.activeProvider !== CLAUDE_BRIDGE_PROVIDER_ID) void poll("periodic");
-    }, POLL_INTERVAL_MS);
+    }, CODEX_CHECK_INTERVAL_MS);
   });
 
   pi.on("session_shutdown", async (_event, _ctx) => {

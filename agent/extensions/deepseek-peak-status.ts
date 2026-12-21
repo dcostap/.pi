@@ -3,9 +3,11 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 const STATUS_KEY = "deepseek-peak-status";
 const UPDATE_INTERVAL_MS = 60_000;
 const DEEPSEEK_PROVIDER = "deepseek";
-const DEEPSEEK_V4_MODELS = new Set(["deepseek-v4-pro", "deepseek-v4-flash"]);
+const PEAK_PRICED_MODELS = new Set(["deepseek-flash", "deepseek-v4-pro", "deepseek-v4-flash"]);
 
-// DeepSeek official V4 peak windows, in UTC. End is exclusive.
+// Peak windows in UTC, Monday to Friday. End is exclusive.
+// https://api-docs.deepseek.com/quick_start/pricing
+// Chinese public holidays are off-peak too, but this status does not know them.
 const PEAK_WINDOWS_UTC = [
   { startHour: 1, endHour: 4 },
   { startHour: 6, endHour: 10 },
@@ -17,9 +19,9 @@ type PeakState = {
   hoursUntil: number;
 };
 
-function isOfficialDeepSeekV4(ctx: ExtensionContext): boolean {
+function hasPeakPricing(ctx: ExtensionContext): boolean {
   const model = ctx.model;
-  return model?.provider === DEEPSEEK_PROVIDER && DEEPSEEK_V4_MODELS.has(model.id);
+  return model?.provider === DEEPSEEK_PROVIDER && PEAK_PRICED_MODELS.has(model.id);
 }
 
 function utcDateAt(date: Date, hour: number): Date {
@@ -34,14 +36,19 @@ function utcDateAt(date: Date, hour: number): Date {
   ));
 }
 
-function getPeakState(now = new Date()): PeakState {
+function isWeekday(date: Date): boolean {
+  const day = date.getUTCDay();
+  return day >= 1 && day <= 5;
+}
+
+export function getPeakState(now = new Date()): PeakState {
   const utcHour = now.getUTCHours() + now.getUTCMinutes() / 60 + now.getUTCSeconds() / 3600;
-  const isPeak = PEAK_WINDOWS_UTC.some(
+  const isPeak = isWeekday(now) && PEAK_WINDOWS_UTC.some(
     ({ startHour, endHour }) => utcHour >= startHour && utcHour < endHour,
   );
 
   const candidates: Date[] = [];
-  for (const dayOffset of [0, 1]) {
+  for (const dayOffset of [0, 1, 2, 3]) {
     const base = new Date(Date.UTC(
       now.getUTCFullYear(),
       now.getUTCMonth(),
@@ -52,6 +59,7 @@ function getPeakState(now = new Date()): PeakState {
       0,
     ));
 
+    if (!isWeekday(base)) continue;
     for (const { startHour, endHour } of PEAK_WINDOWS_UTC) {
       candidates.push(utcDateAt(base, startHour), utcDateAt(base, endHour));
     }
@@ -72,7 +80,8 @@ function formatTransition(date?: Date): string {
   if (!date) return "??:?? local";
   const hours = String(date.getHours()).padStart(2, "0");
   const minutes = String(date.getMinutes()).padStart(2, "0");
-  return `${hours}:${minutes} local`;
+  const day = date.getTime() - Date.now() >= 86_400_000 ? `${date.toLocaleDateString("en", { weekday: "short" })} ` : "";
+  return `${day}${hours}:${minutes} local`;
 }
 
 function safeSetStatus(ctx: ExtensionContext, value: string | undefined): void {
@@ -116,7 +125,7 @@ function updateStatus(
   ctx: ExtensionContext,
   setStatus: (ctx: ExtensionContext, value: string | undefined) => void = safeSetStatus,
 ): void {
-  if (!isOfficialDeepSeekV4(ctx)) {
+  if (!hasPeakPricing(ctx)) {
     setStatus(ctx, undefined);
     return;
   }
@@ -163,13 +172,13 @@ export default function (pi: ExtensionAPI) {
   });
 
   pi.registerCommand("deepseek-peak", {
-    description: "Show DeepSeek official V4 peak/off-peak pricing window status",
+    description: "Show DeepSeek peak/off-peak pricing window status",
     handler: async (_args, ctx) => {
       const state = getPeakState();
       const until = formatTransition(state.nextTransition);
       const remaining = formatHoursLeft(state.hoursUntil);
       const status = state.isPeak ? "peak hours (2× price)" : "off-peak hours";
-      const schedule = "Peak UTC: 01:00–04:00 and 06:00–10:00";
+      const schedule = "Peak UTC: 01:00–04:00 and 06:00–10:00, Monday to Friday";
       ctx.ui.notify(
         `DeepSeek API is currently in ${status}. Next change: ${until} (${remaining} left). ${schedule}.`,
         state.isPeak ? "warning" : "info",

@@ -25,7 +25,8 @@
  * - Ctrl+D duplicates the current line below and moves the cursor to it.
  */
 
-import { appendFileSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { parsePromptFile } from "./_shared/prompt-file.js";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -259,26 +260,13 @@ function replyText(reply: AssistantMessage): string {
 	return reply.content.filter((block) => block.type === "text").map((block) => block.text).join("");
 }
 
-function parsePromptContent(filePath: string): string | null {
-	try {
-		const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-		const lines = raw.split(/\r?\n/);
-		if (lines[0]?.trim() !== "---") return raw.trim();
-
-		const frontmatterEnd = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
-		return (frontmatterEnd === -1 ? raw : lines.slice(frontmatterEnd + 1).join("\n")).trim();
-	} catch {
-		return null;
-	}
-}
-
 function loadInlinePromptCandidates(pi: ExtensionAPI): InlinePromptCandidate[] {
 	const candidates: InlinePromptCandidate[] = [];
 	const seenText = new Set<string>();
 
 	for (const command of pi.getCommands()) {
 		if (command.source !== "prompt") continue;
-		const text = parsePromptContent(command.sourceInfo.path);
+		const text = parsePromptFile(command.sourceInfo.path)?.content;
 		if (!text || /[\r\n]/.test(text) || seenText.has(text)) continue;
 		const firstToken = text.match(/^\S+/)?.[0];
 		const firstWord = firstToken?.replace(/[.,!?;:)\]}]+$/u, "");

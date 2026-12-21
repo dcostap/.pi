@@ -10,7 +10,7 @@ import { getFirecrawlClient, scrapeWithFirecrawl } from "./firecrawl.ts";
 import { handleGitHubUrl, parseGitHubUrl } from "./github.ts";
 import { parseJinaTargetMetadata } from "./jina-response.ts";
 import { assessWeakness, resolveBodyContentType } from "./quality-signals.ts";
-import { readResponseBuffer, readResponseText, ResponseSizeLimitError } from "./response-body.ts";
+import { decodeBody, readResponseBuffer, readResponseText, ResponseSizeLimitError } from "./response-body.ts";
 import { processExtractedContentWithSpark } from "./summarize.ts";
 import { resolveUrl, thirdPartyFallbackBlockReason, type UrlResolution } from "./url-routing.ts";
 import { makeArtifactDir, saveBuffer, saveJson, saveText, safeName, stripMarkdown } from "./utils.ts";
@@ -470,15 +470,15 @@ async function fetchWithCurl(
 	);
 	const actualContentType = (responseHeaders["content-type"] || "").toLowerCase();
 	const body = readFileSync(bodyPath);
-	const decoded = body.toString("utf8");
-	const contentType = resolveBodyContentType(actualContentType, decoded, expectedContentType);
+	const text = decodeBody(body, actualContentType);
+	const contentType = resolveBodyContentType(actualContentType, text, expectedContentType);
 	const limit = isProbablyPdf(contentType, finalUrl) ? maxPdfBytes : maxTextBytes;
 	if (body.byteLength > limit) {
 		rmSync(bodyPath, { force: true });
 		throw new ResponseSizeLimitError("curl response", limit, body.byteLength);
 	}
 	rmSync(bodyPath, { force: true });
-	return { finalUrl, status, contentType, responseHeaders, body, headerPath, fetchMs: Date.now() - startedAt };
+	return { finalUrl, status, contentType, responseHeaders, body, text, headerPath, fetchMs: Date.now() - startedAt };
 }
 
 async function localFetch(
@@ -544,7 +544,7 @@ async function localFetch(
 			};
 		}
 		if (isTextLike(curl.contentType) && !curl.contentType.includes("html")) {
-			const text = curl.body.toString("utf8");
+			const text = curl.text;
 			const markdownLike = isMarkdownLike(curl.contentType);
 			files.raw = saveText(join(artifactDir, "raw.txt"), text);
 			return {
@@ -609,7 +609,7 @@ async function localFetch(
 				},
 			};
 		}
-		const html = curl.body.toString("utf8");
+		const html = curl.text;
 		files.rawHtml = saveText(join(artifactDir, "raw.html"), html);
 		const extractStartedAt = Date.now();
 		const extracted = await extractHtmlContent(html, curl.finalUrl, signal);

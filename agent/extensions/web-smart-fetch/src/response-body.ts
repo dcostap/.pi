@@ -62,11 +62,28 @@ export async function readResponseBuffer(
 	return Buffer.concat(chunks.map((chunk) => Buffer.from(chunk)), total);
 }
 
+/** Decode text with the BOM, the Content-Type charset or the HTML meta charset, in that order. */
+export function decodeBody(body: Uint8Array, contentType: string): string {
+	const head = Buffer.from(body.subarray(0, 1024)).toString("latin1");
+	const declared = contentType.match(/charset\s*=\s*["']?([^\s"';]+)/i)?.[1];
+	const meta = declared ? undefined : head.match(/<meta\b[^>]*\bcharset\s*=\s*["']?([^\s"'/>;]+)/i)?.[1];
+	// ASCII bytes were readable enough to find the tag, so a UTF-16 meta charset is wrong.
+	let label = declared ?? (meta && !/^utf-?16/i.test(meta) ? meta : "utf-8");
+	if (head.startsWith("\xef\xbb\xbf")) label = "utf-8";
+	else if (head.startsWith("\xff\xfe")) label = "utf-16le";
+	else if (head.startsWith("\xfe\xff")) label = "utf-16be";
+	try {
+		return new TextDecoder(label).decode(body);
+	} catch {
+		return new TextDecoder().decode(body); // The page declares an unknown charset.
+	}
+}
+
 export async function readResponseText(
 	response: Response,
 	maxBytes: number,
 	label = "Response body",
 	signal?: AbortSignal,
 ): Promise<string> {
-	return (await readResponseBuffer(response, maxBytes, label, signal)).toString("utf8");
+	return decodeBody(await readResponseBuffer(response, maxBytes, label, signal), response.headers.get("content-type") ?? "");
 }

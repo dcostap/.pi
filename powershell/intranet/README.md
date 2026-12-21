@@ -83,7 +83,7 @@ try {
     Invoke-WebRequest -UseBasicParsing 'https://raw.githubusercontent.com/nodejs/node/v22.23.3/LICENSE' `
         -OutFile (Join-Path $runtimeStage 'Node-LICENSE.txt')
     npm --prefix $runtimeStage install --save-exact --omit=dev --ignore-scripts --no-audit --no-fund `
-        '@earendil-works/pi-coding-agent@1.3.0'
+        '@earendil-works/pi-coding-agent@1.10.0'
     if ($LASTEXITCODE -ne 0) { throw 'Pi runtime installation failed.' }
     $cli = Join-Path $runtimeStage 'node_modules\@earendil-works\pi-coding-agent\dist\bundle\cli.js'
     & $node $cli --version

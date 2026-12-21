@@ -300,6 +300,7 @@ type AgentRecord = SerializedAgent & {
 	settling: boolean;
 	attempt: number;
 	stopRequested: boolean;
+	cancelRetryDelay?: () => void;
 	client?: RpcClient;
 	completion?: Promise<void>;
 	resolveCompletion?: () => void;
@@ -703,7 +704,7 @@ function inspectPersistedRecord(record: AgentRecord): void {
 	record.state = "cold";
 }
 
-class RpcClient {
+export class RpcClient {
 	private child: ChildProcessWithoutNullStreams | null = null;
 	private exitPromise?: Promise<number | null>;
 	private buffer = "";
@@ -716,6 +717,7 @@ class RpcClient {
 		private readonly parentCwd: string,
 		private readonly onEvent: (event: any) => void,
 		private readonly hierarchyRegistryDir?: string,
+		private readonly resolveInvocation = getPiInvocation,
 	) {}
 
 	start(): void {
@@ -728,7 +730,7 @@ class RpcClient {
 		];
 		if (!this.record.contextFiles) args.push("--no-context-files");
 		if (this.record.systemPromptPath) args.push("--append-system-prompt", this.record.systemPromptPath);
-		const invocation = getPiInvocation(args);
+		const invocation = this.resolveInvocation(args);
 		this.child = spawn(invocation.command, invocation.args, {
 			cwd: this.record.cwd ?? this.parentCwd,
 			shell: false,
@@ -745,8 +747,11 @@ class RpcClient {
 				[PROMPT_CACHE_ENV]: this.record.promptCacheKey ?? this.record.sessionFile,
 			},
 		});
-		this.child.stdout.on("data", (chunk) => {
-			this.buffer += chunk.toString();
+		// Decode as a stream. A pipe chunk can end inside a multi-byte character.
+		this.child.stdout.setEncoding("utf8");
+		this.child.stderr.setEncoding("utf8");
+		this.child.stdout.on("data", (chunk: string) => {
+			this.buffer += chunk;
 			let index = this.buffer.indexOf("\n");
 			while (index !== -1) {
 				const line = this.buffer.slice(0, index).trim();
@@ -755,8 +760,8 @@ class RpcClient {
 				index = this.buffer.indexOf("\n");
 			}
 		});
-		this.child.stderr.on("data", (chunk) => {
-			this.stderr += chunk.toString();
+		this.child.stderr.on("data", (chunk: string) => {
+			this.stderr += chunk;
 			if (this.stderr.length > MAX_RPC_STDERR_CHARS) this.stderr = this.stderr.slice(-MAX_RPC_STDERR_CHARS);
 		});
 		this.child.stdin.on("error", (error) => { this.rejectPending(error); });
@@ -860,7 +865,7 @@ class RpcClient {
 	}
 }
 
-class SubagentManager {
+export class SubagentManager {
 	private readonly records = new Map<string, AgentRecord>();
 	private readonly batches = new Map<string, BatchRecord>();
 	private readonly queue: AgentRecord[] = [];
@@ -875,6 +880,7 @@ class SubagentManager {
 		private readonly cwd: string,
 		private readonly compactionPolicy: ManagedSubagentCompactionPolicy,
 		private readonly hierarchyRegistryDir?: string,
+		private readonly createClient = (...args: ConstructorParameters<typeof RpcClient>) => new RpcClient(...args),
 	) {}
 
 	restore(items: SerializedAgent[], batches: SerializedBatch[] = []): void {
@@ -963,6 +969,7 @@ class SubagentManager {
 		}
 		if (!allowContinuation) throw new Error(`${id} is ${record.state}; multi-target messages do not continue completed or unavailable runs`);
 		if (record.state === "queued") throw new Error(`${id} is queued and has not started; wait for it to begin before sending another task`);
+		if (record.state !== "cold") throw new Error(`${id} is restarting after a failed attempt; send the message again after it starts`);
 		record.currentPrompt = prompt;
 		record.currentTaskSummary = oneLine(prompt, 160);
 		record.runNumber++;
@@ -1164,7 +1171,12 @@ class SubagentManager {
 			addActivity(record, "stop requested");
 			this.emit({ kind: "changed", id: record.id });
 			const client = record.client;
-			if (!client) return;
+			if (!client) {
+				// No process runs between attempts.
+				record.cancelRetryDelay?.();
+				await record.completion;
+				return;
+			}
 			const method = await stopManagedProcessTree({
 				requestDescendantStop: async () => {
 					await client.send("prompt", { message: `/${STOP_TREE_COMMAND}` }, RECURSIVE_STOP_TIMEOUT_MS);
@@ -1251,6 +1263,16 @@ class SubagentManager {
 		});
 	}
 
+	/** Wait before the next attempt. A stop request ends the wait. */
+	private async retryDelay(record: AgentRecord, delayMs: number): Promise<void> {
+		if (record.stopRequested) return;
+		await new Promise<void>((resolve) => {
+			const timer = setTimeout(resolve, delayMs);
+			record.cancelRetryDelay = () => { clearTimeout(timer); resolve(); };
+		});
+		record.cancelRetryDelay = undefined;
+	}
+
 	private async run(record: AgentRecord): Promise<void> {
 		let terminalError: string | undefined;
 		for (let attempt = 1; attempt <= MAX_RETRIES + 1; attempt++) {
@@ -1263,7 +1285,7 @@ class SubagentManager {
 			let attemptUsedTool = false;
 			let resolveCompleted!: () => void;
 			const completedPromise = new Promise<void>((resolve) => { resolveCompleted = resolve; });
-			const client = new RpcClient(record, this.cwd, (event) => {
+			const client = this.createClient(record, this.cwd, (event) => {
 				if (event.type === "tool_execution_start") attemptUsedTool = true;
 				const changed = this.applyEvent(record, event);
 				if (event.type === "agent_settled") {
@@ -1309,7 +1331,6 @@ class SubagentManager {
 				} catch {}
 				const winner = await Promise.race([completedPromise.then(() => "completed" as const), exitPromise.then(() => "exit" as const)]);
 				if (winner === "completed") {
-					await client.terminate();
 					// agent_settled is the session-level terminal boundary. If the
 					// final assistant message succeeded, any earlier provider error
 					// was recovered even if that success was only visible via
@@ -1318,11 +1339,16 @@ class SubagentManager {
 						record.error = undefined;
 					}
 					if (!record.stopRequested && !attemptUsedTool && isTransientFailure(record.error) && attempt <= MAX_RETRIES) {
-						terminalError = record.error;
+						// The run is not settling after all. A stop request must end it before the next attempt.
+						record.settling = false;
+						record.client = undefined;
 						record.error = undefined;
-						await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS * attempt));
+						await client.terminate();
+						await this.retryDelay(record, RETRY_DELAY_MS * attempt);
+						if (record.stopRequested) break;
 						continue;
 					}
+					await client.terminate();
 					terminalError = undefined;
 					break;
 				}
@@ -1334,7 +1360,9 @@ class SubagentManager {
 			}
 			if (record.stopRequested) break;
 			if (attemptUsedTool || !isTransientFailure(terminalError) || attempt > MAX_RETRIES) break;
-			await new Promise((resolve) => setTimeout(resolve, RETRY_DELAY_MS * attempt));
+			record.client = undefined;
+			await this.retryDelay(record, RETRY_DELAY_MS * attempt);
+			if (record.stopRequested) break;
 		}
 		record.client = undefined;
 		record.activeTools.clear();

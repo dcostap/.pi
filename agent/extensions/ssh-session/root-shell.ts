@@ -1,4 +1,5 @@
 import type { ExtensionCommandContext } from "@earendil-works/pi-coding-agent";
+import { StringDecoder } from "node:string_decoder";
 import type { Client, ClientChannel } from "ssh2";
 import { TailBuffer } from "../background-processes/tail-buffer.ts";
 import {
@@ -42,8 +43,11 @@ export class RootShell {
 	get isClosed(): boolean { return this.closed; }
 
 	private constructor(private readonly channel: ClientChannel) {
-		channel.on("data", (chunk: Buffer) => this.receive(chunk));
-		channel.stderr.on("data", (chunk: Buffer) => this.receive(chunk));
+		// Decode each stream separately. A packet can end inside a multi-byte character.
+		const stdout = new StringDecoder("utf8");
+		const stderr = new StringDecoder("utf8");
+		channel.on("data", (chunk: Buffer) => this.receive(stdout.write(chunk)));
+		channel.stderr.on("data", (chunk: Buffer) => this.receive(stderr.write(chunk)));
 		channel.on("error", (error: Error) => this.fail(error));
 		channel.on("close", () => this.fail(new Error("Privileged SSH channel closed")));
 	}
@@ -72,6 +76,8 @@ export class RootShell {
 			let channel: ClientChannel | undefined;
 			let settled = false;
 			let stdoutBuffer = "";
+			const stdoutDecoder = new StringDecoder("utf8");
+			const stderrDecoder = new StringDecoder("utf8");
 			const wasRaw = Boolean(process.stdin.isRaw);
 
 			const finish = (ok: boolean, error?: string) => {
@@ -96,7 +102,7 @@ export class RootShell {
 				if (channel?.writable) channel.write(data);
 			};
 			const onStdout = (data: Buffer) => {
-				stdoutBuffer += data.toString("utf8");
+				stdoutBuffer += stdoutDecoder.write(data);
 				const markerIndex = stdoutBuffer.indexOf(readyMarker);
 				if (markerIndex >= 0) {
 					const visible = stdoutBuffer.slice(0, markerIndex);
@@ -111,7 +117,7 @@ export class RootShell {
 					stdoutBuffer = stdoutBuffer.slice(visibleLength);
 				}
 			};
-			const onStderr = (data: Buffer) => process.stdout.write(sanitizeTerminalText(data.toString("utf8")));
+			const onStderr = (data: Buffer) => process.stdout.write(sanitizeTerminalText(stderrDecoder.write(data)));
 			const onError = (error: Error) => finish(false, error.message);
 			const onClose = () => finish(false, "Privileged channel closed before authorization completed");
 
@@ -203,10 +209,10 @@ export class RootShell {
 		});
 	}
 
-	private receive(chunk: Buffer): void {
+	private receive(text: string): void {
 		const pending = this.pending;
 		if (!pending) return;
-		pending.buffer += chunk.toString("utf8").replaceAll("\r", "");
+		pending.buffer += text.replaceAll("\r", "");
 
 		if (!pending.started) {
 			const beginIndex = pending.buffer.indexOf(pending.beginMarker);

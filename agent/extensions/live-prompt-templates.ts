@@ -1,5 +1,3 @@
-import { readFileSync } from "node:fs";
-
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import {
 	type AutocompleteItem,
@@ -7,6 +5,7 @@ import {
 	type AutocompleteSuggestions,
 	fuzzyFilter,
 } from "@earendil-works/pi-tui";
+import { parsePromptFile } from "./_shared/prompt-file.js";
 
 type LoadedPrompt = {
 	name: string;
@@ -22,49 +21,6 @@ type SlashContext = {
 
 const SLASH_TOKEN = /(?:^|[ \t])(\/[a-zA-Z0-9._:-]*)$/;
 const PLACEHOLDER = /\$\{(\d+|ARGUMENTS|@):-([^}]*)\}|\$\{@:(\d+)(?::(\d+))?\}|\$(ARGUMENTS|@|\d+)/g;
-
-function unquoteYamlScalar(value: string): string {
-	const trimmed = value.trim();
-	if (trimmed.length >= 2) {
-		const first = trimmed[0];
-		const last = trimmed[trimmed.length - 1];
-		if ((first === '"' && last === '"') || (first === "'" && last === "'")) {
-			return trimmed.slice(1, -1);
-		}
-	}
-	return trimmed;
-}
-
-function parsePromptFile(filePath: string): { content: string; argumentHint?: string } | null {
-	try {
-		const raw = readFileSync(filePath, "utf8").replace(/^\uFEFF/, "");
-		const lines = raw.split(/\r?\n/);
-		if (lines[0]?.trim() !== "---") {
-			return { content: raw.trim() };
-		}
-
-		const end = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
-		if (end === -1) {
-			return { content: raw.trim() };
-		}
-
-		let argumentHint: string | undefined;
-		for (const line of lines.slice(1, end)) {
-			const match = line.match(/^argument-hint\s*:\s*(.*)$/i);
-			if (match) {
-				argumentHint = unquoteYamlScalar(match[1] ?? "") || undefined;
-				break;
-			}
-		}
-
-		return {
-			content: lines.slice(end + 1).join("\n").trim(),
-			...(argumentHint && { argumentHint }),
-		};
-	} catch {
-		return null;
-	}
-}
 
 function getHintPlaceholders(argumentHint: string | undefined): string[] {
 	if (!argumentHint) return [];

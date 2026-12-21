@@ -100,7 +100,7 @@ describe("snapshot collection", () => {
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}
-	});
+	}, 60_000); // It starts about ten git processes. That can take several seconds on a busy Windows PC.
 
 	test("combines staged and unstaged line activity and marks untracked lines approximate", async () => {
 		const calls: string[][] = [];

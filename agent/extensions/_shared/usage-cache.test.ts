@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CLAUDE_USAGE_INTERVAL_MS as HOUR, sharedClaudeUsage, readUsageSnapshot } from "./claude-usage-cache";
+import { CLAUDE_USAGE_INTERVAL_MS as HOUR, sharedClaudeUsage, readUsageSnapshot } from "./usage-cache";
 
 async function temporary(run: (file: string) => Promise<void>) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "pi-usage-test-"));
@@ -63,7 +63,7 @@ test("HTTP errors are shared without automatic retries", () => temporary(async (
 }));
 
 test("independent processes share the lock and cooldown", () => temporary(async (file) => {
-  const module = fileURLToPath(new URL("./claude-usage-cache.ts", import.meta.url));
+  const module = fileURLToPath(new URL("./usage-cache.ts", import.meta.url));
   const script = `import { sharedClaudeUsage } from ${JSON.stringify(module)};
     import { appendFileSync } from 'node:fs';
     await sharedClaudeUsage(${JSON.stringify(file)}, async () => {

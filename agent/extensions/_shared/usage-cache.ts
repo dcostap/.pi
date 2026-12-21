@@ -18,7 +18,7 @@ export function readUsageSnapshot<T>(file: string): Snapshot<T> | undefined {
   }
 }
 
-function save<T>(file: string, snapshot: Snapshot<T>): void {
+export function saveUsageSnapshot<T>(file: string, snapshot: Snapshot<T>): void {
   const temporary = `${file}.${randomUUID()}.tmp`;
   try {
     fs.writeFileSync(temporary, JSON.stringify(snapshot), { mode: 0o600 });
@@ -61,9 +61,9 @@ export async function sharedClaudeUsage<T>(
       return previous.data;
     }
     // Reserve before the request. Errors and process exits also start the cooldown.
-    save(file, { attemptedAt, data: previous?.data });
+    saveUsageSnapshot(file, { attemptedAt, data: previous?.data });
     const data = await fetchUsage();
-    save(file, { attemptedAt, data });
+    saveUsageSnapshot(file, { attemptedAt, data });
     return data;
   } finally {
     fs.rmdirSync(lock);
