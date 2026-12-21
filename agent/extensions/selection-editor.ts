@@ -11,6 +11,7 @@
  * - Ctrl+Z undo and Ctrl+Y redo
  * - Paste the same collapsed paste twice within two seconds to force it inline
  * - Chrome-style inline completion from one-line prompt templates
+ * - Predicted next prompt as ghost text in the empty editor after a run: Tab or Right accepts, Escape dismisses
  * - Typing replaces selection
  * - Backspace/Delete/word-delete remove selection
  * - Escape clears selection first
@@ -29,7 +30,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { randomUUID } from "node:crypto";
 
-import { copyToClipboard, CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
+import { convertToLlm, copyToClipboard, CustomEditor, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { CURSOR_MARKER, decodeKittyPrintable, isKeyRelease, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { keepCursorInRender } from "./_shared/cursor-render.ts";
 import { mediaSpans } from "./_shared/media.ts";
@@ -111,6 +112,47 @@ const ENABLE_KEY_DEBUG_LOG = process.env.PI_SELECTION_EDITOR_KEY_DEBUG === "1";
 const KEY_DEBUG_PREVIEW_CHARS = 160;
 const PASTE_MARKER_REGEX = /\[paste #(\d+)( \+\d+ lines| \d+ chars)?\]/g;
 const PROMPT_PLACEHOLDER_REGEX = /\{\{[^{}\r\n]+\}\}/g;
+// The instruction t3code gives Codex's thread/sample.
+const SUGGESTION_INSTRUCTION =
+	"Predict the human user's next message in their own words, under 20 words. If there's no clear follow-up, reply with nothing. Output only the message. Do not use tools.";
+
+/** The suggestion worth showing, or null for empty, refusing or rambling replies. */
+export function cleanPromptSuggestion(reply: string): string | null {
+	const text = reply.trim().replace(/^"(.*)"$/s, "$1").trim();
+	if (!/[\p{L}\p{N}]/u.test(text) || /[\r\n]/.test(text) || text.length > 300) return null;
+	if (/^\(?(nothing|none|no clear follow-up)\b/i.test(text)) return null;
+	return text;
+}
+
+/**
+ * Codex's thread/sample, rebuilt: the request that produced the final answer, then that
+ * answer and one instruction, on the model and session that answered. The prefix is the
+ * main conversation's, so the provider serves it from the cache the turn just wrote.
+ */
+async function predictNextPrompt(ctx: any, request: any[], answer: any, signal: AbortSignal): Promise<any | null> {
+	const model = ctx.modelRegistry.find(answer.provider, answer.model);
+	if (!model) return null;
+	const auth = await ctx.modelRegistry.getApiKeyAndHeaders(model);
+	if (!auth?.ok || signal.aborted) return null;
+	const instruction = { role: "user", content: [{ type: "text", text: SUGGESTION_INSTRUCTION }], timestamp: Date.now() };
+	return ctx.modelRegistry.complete(
+		model,
+		{ messages: [...convertToLlm([...request, answer]), instruction] },
+		{
+			apiKey: auth.apiKey,
+			headers: auth.headers,
+			reasoning: answer.thinkingLevel && answer.thinkingLevel !== "off" ? answer.thinkingLevel : undefined,
+			sessionId: ctx.sessionManager.getSessionId(),
+			// One-off for claude-bridge: it answers from a copy of its Claude Code session instead of the live one.
+			...(model.provider === "claude-bridge" ? { cacheRetention: "none" } : {}),
+			signal,
+		},
+	);
+}
+
+function replyText(reply: any): string {
+	return reply.content.filter((block: any) => block.type === "text").map((block: any) => block.text).join("");
+}
 
 function parsePromptContent(filePath: string): string | null {
 	try {
@@ -149,6 +191,7 @@ class SelectionEditor extends CustomEditor {
 	private selectionAnchor: Pos | null = null;
 	private inlinePromptCompletion: InlinePromptCompletion | null = null;
 	private inlinePromptContinuation: InlinePromptContinuation | null = null;
+	private promptSuggestion: string | null = null;
 	private readonly inlinePromptCounterColor: (text: string) => string;
 	private customPasteChunks: string[] = [];
 	private customPasteInProgress = false;
@@ -163,6 +206,7 @@ class SelectionEditor extends CustomEditor {
 	constructor(
 		private readonly inlinePromptCandidates: InlinePromptCandidate[],
 		private readonly highlightMedia: (text: string) => string,
+		private readonly ghost: (text: string) => string,
 		...args: ConstructorParameters<typeof CustomEditor>
 	) {
 		super(...args);
@@ -585,7 +629,26 @@ class SelectionEditor extends CustomEditor {
 		return true;
 	}
 
+	/** Shown while the editor is empty, until accepted, dismissed or the next run starts. */
+	setPromptSuggestion(text: string | null): void {
+		this.promptSuggestion = text;
+		this.tui.requestRender();
+	}
+
+	private visiblePromptSuggestion(): string | null {
+		return this.promptSuggestion !== null && this.getText() === "" ? this.promptSuggestion : null;
+	}
+
+	private renderPromptSuggestion(suggestion: string, width: number, emitCursorMarker: boolean): { text: string; width: number; cursorInPadding: boolean } {
+		const text = truncateToWidth(suggestion, width, "…");
+		const marker = emitCursorMarker ? CURSOR_MARKER : "";
+		if (this.tui.getShowHardwareCursor()) return { text: marker + this.ghost(text), width: visibleWidth(text), cursorInPadding: false };
+		const first = [...this.i.segment(text)][0]?.segment ?? "";
+		return { text: `${marker}${REVERSE}${first}${RESET}${this.ghost(text.slice(first.length))}`, width: visibleWidth(text), cursorInPadding: false };
+	}
+
 	resetAfterSubmit(): void {
+		this.promptSuggestion = null;
 		this.inlinePromptCompletion = null;
 		this.inlinePromptContinuation = null;
 		this.clearSelection();
@@ -1474,7 +1537,10 @@ class SelectionEditor extends CustomEditor {
 			const hasCursor = visualIndex === currentVisualLine;
 			const cursorPos = hasCursor ? Math.max(0, Math.min(rawText.length, this.i.state.cursorCol - vl.startCol)) : null;
 
-			const rendered = this.renderVisualLine(rawText, vl.logicalLine, vl.startCol, cursorPos, selectionRange, emitCursorMarker);
+			const suggestion = hasCursor ? this.visiblePromptSuggestion() : null;
+			const rendered = suggestion !== null
+				? this.renderPromptSuggestion(suggestion, layoutWidth, emitCursorMarker)
+				: this.renderVisualLine(rawText, vl.logicalLine, vl.startCol, cursorPos, selectionRange, emitCursorMarker);
 			const padding = " ".repeat(Math.max(0, contentWidth - rendered.width));
 			const cursorOverflowsIntoPadding = rendered.cursorInPadding && rendered.width > contentWidth;
 			const lineRightPadding = cursorOverflowsIntoPadding && paddingX > 0 ? rightPadding.slice(1) : rightPadding;
@@ -1518,6 +1584,20 @@ class SelectionEditor extends CustomEditor {
 	handleInput(data: string): void {
 		this.debugKeyInput(data);
 		if (isKeyRelease(data)) return;
+		const suggestion = this.visiblePromptSuggestion();
+		if (suggestion !== null && !this.isShowingAutocomplete()) {
+			if (matchesKey(data, "tab") || matchesKey(data, "right")) {
+				this.promptSuggestion = null;
+				this.i.pushUndoSnapshot();
+				this.i.insertTextAtCursorInternal(suggestion);
+				this.tui.requestRender();
+				return;
+			}
+			if (matchesKey(data, "escape")) {
+				this.setPromptSuggestion(null);
+				return;
+			}
+		}
 		if (this.handleInlinePromptCompletionInput(data)) return;
 		if (this.inlinePromptContinuation && this.getInlinePromptInputKind(data) === null) {
 			this.inlinePromptContinuation = null;
@@ -1730,6 +1810,14 @@ class SelectionEditor extends CustomEditor {
 export default function (pi: ExtensionAPI) {
 	let activeEditor: SelectionEditor | null = null;
 	let restoreCursorRender: (() => void) | null = null;
+	let suggestionRun: AbortController | null = null;
+	// The last request of the run and the answer it produced.
+	let lastRequest: any[] | null = null;
+	let lastAnswer: any = null;
+	const cancelSuggestion = () => {
+		suggestionRun?.abort();
+		suggestionRun = null;
+	};
 
 	pi.on("session_start", (_event, ctx) => {
 		// The TUI accepts input before extension session_start handlers finish. Capture
@@ -1741,17 +1829,57 @@ export default function (pi: ExtensionAPI) {
 			tui.setShowHardwareCursor(true);
 			restoreCursorRender?.();
 			restoreCursorRender = keepCursorInRender(tui);
-			activeEditor = new SelectionEditor(inlinePromptCandidates, text => ctx.ui.theme.fg("accent", text), tui, theme, kb);
+			activeEditor = new SelectionEditor(
+				inlinePromptCandidates,
+				text => ctx.ui.theme.fg("accent", text),
+				text => ctx.ui.theme.fg("dim", text),
+				tui,
+				theme,
+				kb,
+			);
 			return activeEditor;
 		});
 		activeEditor?.restoreTransferredText(expandedTextBeforeSwap);
 	});
 
+	pi.on("context_with_system", (event) => {
+		lastRequest = event.messages;
+	});
+
+	pi.on("agent_end", (event) => {
+		const last: any = event.messages.at(-1);
+		lastAnswer = last?.role === "assistant" && last.stopReason === "stop" ? last : null;
+	});
+
+	pi.on("agent_settled", (event, ctx) => {
+		cancelSuggestion();
+		const editor = activeEditor;
+		const request = lastRequest;
+		const answer = lastAnswer;
+		if (event.aborted || !ctx.hasUI || !editor || editor.getText() !== "" || !request || !answer) return;
+		const run = new AbortController();
+		suggestionRun = run;
+		// Best effort: a failed prediction just shows nothing.
+		void predictNextPrompt(ctx, request, answer, run.signal)
+			.then((reply) => {
+				if (!reply) return;
+				if (reply.usage) pi.appendUsage({ kind: "prompt_suggestion", provider: reply.provider, model: reply.model, usage: reply.usage });
+				const text = reply.stopReason === "stop" ? cleanPromptSuggestion(replyText(reply)) : null;
+				if (text && !run.signal.aborted && editor === activeEditor) editor.setPromptSuggestion(text);
+			})
+			.catch(() => {})
+			.finally(() => {
+				if (suggestionRun === run) suggestionRun = null;
+			});
+	});
+
 	pi.on("before_agent_start", () => {
+		cancelSuggestion();
 		activeEditor?.resetAfterSubmit();
 	});
 
 	pi.on("session_shutdown", () => {
+		cancelSuggestion();
 		restoreCursorRender?.();
 		restoreCursorRender = null;
 	});
