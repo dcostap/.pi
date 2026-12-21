@@ -25,15 +25,10 @@ const CONFIG_FILE = getConfigFile();
 const VISIBLE_PICKER_ROWS = 12;
 const SUMMARY_PROMPT_HEADROOM_TOKENS = 3_000;
 
-const USAGE = [
-	"COMPACTION MODEL",
-	"/compaction-model                 Open the model picker",
-	"/compaction-model pick <search>   Open the picker with a search",
-	"/compaction-model set provider/model (or set off)",
-	"/compaction-model status",
-	"/compaction-model off              Use Pi's normal current-model compaction",
-	`Config: ${CONFIG_FILE}`,
-].join("\n");
+const SESSION_COMMAND = "session-compaction-model";
+type Scope = "session" | "global";
+const titles = { session: "Session compaction model", global: "Global compaction model", compact: "Compact with model" };
+const defaults = { session: "global setting", global: "Pi's current model" };
 
 type ModelItem = {
 	kind: "model";
@@ -44,6 +39,7 @@ type ModelItem = {
 
 type OffItem = {
 	kind: "off";
+	defaultLabel: string;
 };
 
 type PickerItem = ModelItem | OffItem;
@@ -108,6 +104,19 @@ function writeConfig(config: CompactionModelConfig | undefined): void {
 	writeFileSync(CONFIG_FILE, JSON.stringify(config, null, 2) + "\n", "utf8");
 }
 
+function readSessionConfig(ctx: ExtensionContext): CompactionModelConfig | undefined {
+	// This preference spans /tree branches, but forks and clones copy entries into a different session.
+	const sessionId = ctx.sessionManager.getSessionId();
+	const entries = ctx.sessionManager.getEntries();
+	for (let i = entries.length - 1; i >= 0; i--) {
+		const entry = entries[i];
+		if (entry.type !== "custom" || entry.customType !== SESSION_COMMAND) continue;
+		const data = entry.data as { sessionId: string; config?: CompactionModelConfig };
+		if (data?.sessionId === sessionId) return data.config;
+	}
+	return undefined;
+}
+
 function parseProviderModel(value: string): Pick<CompactionModelConfig, "provider" | "model"> | undefined {
 	const trimmed = value.trim();
 	const slash = trimmed.indexOf("/");
@@ -126,7 +135,7 @@ function formatTokens(value: unknown): string {
 }
 
 function modelSearchText(item: PickerItem): string {
-	if (item.kind === "off") return "off disable current model default compaction";
+	if (item.kind === "off") return `off disable ${item.defaultLabel} default compaction`;
 	return `${item.provider}/${item.id} ${item.model.name ?? ""}`;
 }
 
@@ -169,7 +178,7 @@ class CompactionModelSelector extends Container implements Focusable {
 		initialQuery: string,
 		private readonly current: CompactionModelConfig | undefined,
 		private readonly done: (selection: CompactionModelSelection | undefined) => void,
-		purpose: "configure" | "compact",
+		purpose: Scope | "compact",
 		private readonly requestRender: () => void,
 	) {
 		super();
@@ -180,19 +189,18 @@ class CompactionModelSelector extends Container implements Focusable {
 			const currentIndex = sortedModels.findIndex(
 				(item) => current?.provider === item.provider && current.model === item.id,
 			);
-			this.allItems = currentIndex >= 0
-				? [sortedModels[currentIndex]!, { kind: "off" }, ...sortedModels.filter((_, index) => index !== currentIndex)]
-				: [{ kind: "off" }, ...sortedModels];
+			this.allItems = sortedModels;
+			this.allItems.splice(currentIndex + 1, 0, { kind: "off", defaultLabel: defaults[purpose] });
 		}
 		this.filteredItems = this.allItems;
 
-		this.addChild(new Text(theme.fg("accent", theme.bold(purpose === "compact" ? "Compact with model" : "Compaction model")), 0, 0));
-		if (purpose === "configure") {
+		this.addChild(new Text(theme.fg("accent", theme.bold(titles[purpose])), 0, 0));
+		if (purpose !== "compact") {
 			this.addChild(
 				new Text(
 					theme.fg(
 						"muted",
-						`Current: ${current ? modelLabel(current) : "off (Pi's current model)"}`,
+						`Current: ${current ? modelLabel(current) : defaults[purpose]}`,
 					),
 					0,
 					0,
@@ -236,7 +244,7 @@ class CompactionModelSelector extends Container implements Focusable {
 			const prefix = selected ? this.theme.fg("accent", "→ ") : "  ";
 			if (item.kind === "off") {
 				const label = selected ? this.theme.fg("accent", "Off") : "Off";
-				const description = this.theme.fg("muted", " — use Pi's current model");
+				const description = this.theme.fg("muted", ` — use ${item.defaultLabel}`);
 				const check = !this.current ? this.theme.fg("success", " ✓") : "";
 				this.listContainer.addChild(new Text(`${prefix}${label}${description}${check}`, 0, 0));
 				continue;
@@ -363,72 +371,91 @@ function notifyFallback(ctx: any, reason: string, trigger: string, configuredMod
 	);
 }
 
-async function saveModel(ctx: any, provider: string, modelId: string): Promise<void> {
-	const model = ctx.modelRegistry.find(provider, modelId);
-	if (!model) {
-		ctx.ui.notify(`Compaction model not found: ${provider}/${modelId}`, "error");
-		return;
-	}
-
-	const config = { provider: model.provider, model: model.id } satisfies CompactionModelConfig;
-	await writeConfig(config);
-	if (!ctx.modelRegistry.hasConfiguredAuth(model)) {
-		ctx.ui.notify(
-			`Compaction model saved but authentication is unavailable: ${modelLabel(config)}`,
-			"warning",
-		);
-	} else {
-		ctx.ui.notify(`Compaction model set to ${modelLabel(config)}`, "info");
-	}
-}
-
-async function pickModel(ctx: any, initialQuery = ""): Promise<void> {
-	if (!ctx.hasUI || ctx.mode !== "tui") {
-		ctx.ui.notify(USAGE, "error");
-		return;
-	}
-
-	const models = ctx.modelRegistry.getAvailable();
-	const current = await readConfig();
-	const selected = await ctx.ui.custom<CompactionModelSelection | undefined>(
-		(tui: any, theme: Theme, _keybindings: any, done: (selection: CompactionModelSelection | undefined) => void) =>
-			new CompactionModelSelector(theme, models, initialQuery, current, done, "configure", () => tui.requestRender()),
-	);
-	if (!selected) return;
-
-	if (selected.kind === "off") {
-		writeConfig(undefined);
-		ctx.ui.notify("Compaction model override disabled; Pi will use the current model.", "info");
-		return;
-	}
-
-	await saveModel(ctx, selected.model.provider, selected.model.id);
-}
-
-async function showStatus(ctx: any): Promise<void> {
+function showStatus(ctx: ExtensionContext, scope: Scope): void {
 	try {
-		const config = await readConfig();
+		const override = scope === "session" ? readSessionConfig(ctx) : undefined;
+		const config = override ?? readConfig();
+		const title = titles[scope];
 		if (!config) {
-			ctx.ui.notify("Compaction model override: OFF (Pi uses the currently selected model).", "info");
+			ctx.ui.notify(`${title}: Pi's current model.`, "info");
 			return;
 		}
 
+		const source = scope === "session" && !override ? " (global)" : "";
+		const label = `${title}: ${modelLabel(config)}${source}`;
 		const model = ctx.modelRegistry.find(config.provider, config.model);
 		if (!model) {
-			ctx.ui.notify(`Compaction model is configured but not found: ${modelLabel(config)}`, "warning");
+			ctx.ui.notify(`${label} — model not found.`, "warning");
 			return;
 		}
 
-		const authStatus = ctx.modelRegistry.hasConfiguredAuth(model)
-			? "authentication configured"
-			: "authentication unavailable";
+		const hasAuth = ctx.modelRegistry.hasConfiguredAuth(model);
 		ctx.ui.notify(
-			`Compaction model: ${modelLabel(config)} (${formatTokens(model.contextWindow)} context; ${authStatus}).`,
-			ctx.modelRegistry.hasConfiguredAuth(model) ? "info" : "warning",
+			`${label} (${formatTokens(model.contextWindow)} context; authentication ${hasAuth ? "configured" : "unavailable"}).`,
+			hasAuth ? "info" : "warning",
 		);
 	} catch (error) {
 		ctx.ui.notify(`Could not read compaction model configuration: ${error instanceof Error ? error.message : String(error)}`, "error");
 	}
+}
+
+function registerModelCommand(pi: ExtensionAPI, scope: Scope) {
+	const name = scope === "session" ? SESSION_COMMAND : "compaction-model";
+	const usage = [
+		`/${name} [pick <search>]`,
+		`/${name} set provider/model`,
+		`/${name} status`,
+		`/${name} off — use ${defaults[scope]}`,
+		...(scope === "global" ? [`Config: ${CONFIG_FILE}`] : []),
+	].join("\n");
+	pi.registerCommand(name, {
+		description: scope === "session" ? "Override the compaction model for this session only" : "Configure the global model used for context compaction",
+		getArgumentCompletions: (prefix) => ["pick", "set", "status", "off", "help"]
+			.filter((option) => option.startsWith(prefix.trim().toLowerCase()))
+			.map((value) => ({ value, label: value })),
+		handler: async (args, ctx) => {
+			const [action, ...parts] = args.trim().split(/\s+/);
+			const rest = parts.join(" ");
+			let command = action.toLowerCase();
+			if (command === "set" && rest.toLowerCase() === "off") command = "off";
+			let config: CompactionModelConfig | undefined;
+			if (command === "status") return showStatus(ctx, scope);
+			if (!command || command === "pick") {
+				if (!ctx.hasUI || ctx.mode !== "tui") return ctx.ui.notify(usage, "error");
+				const current = scope === "session" ? readSessionConfig(ctx) : readConfig();
+				const selected = await ctx.ui.custom<CompactionModelSelection | undefined>(
+					(tui, theme, _keybindings, done) => new CompactionModelSelector(
+						theme, ctx.modelRegistry.getAvailable(), rest, current, done, scope, () => tui.requestRender(),
+					),
+				);
+				if (!selected) return;
+				if (selected.kind === "model") config = { provider: selected.model.provider, model: selected.model.id };
+			} else if (command === "set") {
+				config = parseProviderModel(rest);
+				if (!config) return ctx.ui.notify(`Expected: /${name} set provider/model`, "error");
+			} else if (command !== "off" && command !== "clear") {
+				return ctx.ui.notify(usage, "info");
+			}
+
+			let unavailable = false;
+			if (config) {
+				const model = ctx.modelRegistry.find(config.provider, config.model);
+				if (!model) return ctx.ui.notify(`Compaction model not found: ${modelLabel(config)}`, "error");
+				config = { provider: model.provider, model: model.id };
+				unavailable = !ctx.modelRegistry.hasConfiguredAuth(model);
+			}
+			if (scope === "session") {
+				pi.appendEntry(SESSION_COMMAND, { sessionId: ctx.sessionManager.getSessionId(), config });
+			} else {
+				writeConfig(config);
+			}
+			const label = config ? modelLabel(config) : defaults[scope];
+			ctx.ui.notify(
+				`${titles[scope]}: ${label}${unavailable ? " (authentication unavailable)" : ""}.`,
+				unavailable ? "warning" : "info",
+			);
+		},
+	});
 }
 
 export default function compactionModelExtension(pi: ExtensionAPI) {
@@ -542,17 +569,22 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 	pi.on("session_before_compact", async (event, ctx) => {
 		if (blockAutomaticCompaction(event)) return { cancel: true };
 		const request = event.reason === "manual" ? oneShot : undefined;
+		const override = request ?? readSessionConfig(ctx);
 		let configuredModel: string | undefined;
 		const fail = (reason: string) => {
 			if (request) {
 				request.error = reason;
 				return { cancel: true as const };
 			}
+			if (override) {
+				if (!event.signal.aborted) ctx.ui.notify(`Compaction with ${modelLabel(override)} failed: ${reason}`, "error");
+				return { cancel: true as const };
+			}
 			notifyFallback(ctx, reason, event.reason, configuredModel);
 			return undefined;
 		};
 		try {
-			const config = request ?? readConfig();
+			const config = override ?? readConfig();
 
 			// No config means "off": let Pi run its normal current-model compaction.
 			if (!config) return;
@@ -575,8 +607,8 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 				return fail(`authentication is unavailable${auth?.error ? `: ${auth.error}` : ""}`);
 			}
 
-			// Let the provider enforce its limit for a one-time model selection.
-			if (!request) {
+			// Only global defaults may fall back based on an estimated context size.
+			if (!override) {
 				const fit = checkModelFits(event.preparation, model);
 				if (!fit.ok) return fail(fit.message);
 			}
@@ -592,13 +624,17 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 				event.customInstructions,
 				event.signal,
 				thinkingLevel,
-				ctx.modelRegistry.streamSimple.bind(ctx.modelRegistry),
+				(m, context, options) => {
+					const stream = ctx.modelRegistry.streamSimple(m, context, options);
+					if (ctx.mode === "tui") pi.events.emit("compaction:stream", stream);
+					return stream;
+				},
 				auth.env,
 			);
 			return { compaction: result as CompactionResult };
 		} catch (error) {
-			// A one-time selection must never fall back to the chat or global model.
-			if (request) {
+			// An explicit selection must never fall back to the chat or global model.
+			if (override) {
 				return fail(event.signal.aborted ? "cancelled" : (error instanceof Error ? error.message : String(error)));
 			}
 			if (!event.signal.aborted) {
@@ -608,52 +644,6 @@ export default function compactionModelExtension(pi: ExtensionAPI) {
 		}
 	});
 
-	pi.registerCommand("compaction-model", {
-		description: "Configure the global model used for context compaction",
-		getArgumentCompletions: (prefix) => {
-			const options = ["pick", "set", "status", "off", "help"];
-			const query = prefix.trim().toLowerCase();
-			return options
-				.filter((option) => option.startsWith(query))
-				.map((value) => ({ value, label: value }));
-		},
-		handler: async (args, ctx) => {
-			const parts = (args || "").trim().split(/\s+/).filter(Boolean);
-			const command = (parts.shift() || "").toLowerCase();
-			const rest = parts.join(" ");
-
-			switch (command) {
-			case "":
-			case "pick":
-				await pickModel(ctx, rest);
-				return;
-			case "set": {
-				if (rest.toLowerCase() === "off") {
-					writeConfig(undefined);
-					ctx.ui.notify("Compaction model override disabled; Pi will use the current model.", "info");
-					return;
-				}
-				const parsed = parseProviderModel(rest);
-				if (!parsed) {
-					ctx.ui.notify("Expected: /compaction-model set provider/model", "error");
-					return;
-				}
-				await saveModel(ctx, parsed.provider, parsed.model);
-				return;
-			}
-			case "off":
-			case "clear":
-				await writeConfig(undefined);
-				ctx.ui.notify("Compaction model override disabled; Pi will use the current model.", "info");
-				return;
-			case "status":
-				await showStatus(ctx);
-				return;
-			case "help":
-			default:
-				ctx.ui.notify(USAGE, "info");
-				return;
-		}
-		},
-	});
+	registerModelCommand(pi, "global");
+	registerModelCommand(pi, "session");
 }

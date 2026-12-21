@@ -4,6 +4,7 @@ import { Container, truncateToWidth, visibleWidth, type Component, type TuiMouse
 import { createSpinnerTicker, spinnerFrame } from "../_shared/spinner.ts";
 import { stepsOf, stepsSummary } from "../antigravity/steps.ts";
 import { formatDuration, type ProcessView } from "../background-processes/formatting.ts";
+import { asBashTransfer } from "../background-processes/ui/tool-call.ts";
 import { commandLines, programSpans } from "./shell.ts";
 
 // Pi has no transcript grouping API. This extension replaces the render of Pi's chat container. In fullscreen
@@ -268,6 +269,19 @@ function changedFiles(components: Component[]): FileChange[] {
 type WaitProcess = Pick<ProcessView, "id" | "title" | "status" | "exitCode" | "elapsedMs">;
 type WaitDetails = { processes?: WaitProcess[]; timedOut?: boolean; timeoutSeconds?: number; interruptedBySteer?: boolean };
 
+const duration = (ms: number) => formatDuration(ms).replace(/ 0s$/, "");
+
+function stillRunning(interrupted: boolean, timeoutSeconds?: number) {
+	if (interrupted) return "still running (wait interrupted)";
+	return `still running${typeof timeoutSeconds === "number" ? ` after ${duration(timeoutSeconds * 1000)}` : ""}`;
+}
+
+function withOutcome(title: string, outcome: string, theme: Theme, width: number) {
+	const suffix = theme.fg("muted", " — ") + outcome;
+	const titleWidth = width - visibleWidth(suffix);
+	return title && titleWidth > 1 ? truncateToWidth(title, titleWidth) + suffix : outcome;
+}
+
 function waitSummary(state: Call, theme: Theme, width: number) {
 	const details = state.result?.details as WaitDetails | undefined;
 	const processes = Array.isArray(details?.processes) && !state.result?.isError
@@ -281,7 +295,6 @@ function waitSummary(state: Call, theme: Theme, width: number) {
 		const target = Array.isArray(ids) ? ids.filter((id) => typeof id === "string").map(oneLine).join(", ") : "";
 		return { icon, texts: [theme.fg("muted", target)] };
 	}
-	const duration = (ms: number) => formatDuration(ms).replace(/ 0s$/, "");
 	const texts = processes.map((process) => {
 		const elapsed = Number.isFinite(process.elapsedMs) ? duration(process.elapsedMs) : "";
 		const color = process.status === "done" ? "success" : process.status === "failed" ? "error" : "warning";
@@ -291,16 +304,13 @@ function waitSummary(state: Call, theme: Theme, width: number) {
 			case "failed": outcome = `failed${typeof process.exitCode === "number" ? ` (exit ${process.exitCode})` : ""}${elapsed ? ` in ${elapsed}` : ""}`; break;
 			case "killed": outcome = `stopped${elapsed ? ` after ${elapsed}` : ""}`; break;
 			case "running":
-				if (details?.interruptedBySteer) outcome = "still running (wait interrupted)";
-				else if (details?.timedOut) outcome = `still running${typeof details.timeoutSeconds === "number" ? ` after ${duration(details.timeoutSeconds * 1000)}` : ""}`;
+				if (details?.interruptedBySteer || details?.timedOut) outcome = stillRunning(!!details.interruptedBySteer, details.timeoutSeconds);
 				else outcome = `running${elapsed ? ` · ${elapsed}` : ""}`;
 				break;
 			default: outcome = "outcome unavailable";
 		}
-		const suffix = theme.fg("muted", " — ") + theme.fg(color, outcome);
 		const title = oneLine(typeof process.title === "string" ? process.title : "") || oneLine(process.id);
-		const titleWidth = width - visibleWidth(suffix);
-		return titleWidth > 1 ? theme.fg("toolOutput", truncateToWidth(title, titleWidth)) + suffix : theme.fg(color, outcome);
+		return withOutcome(theme.fg("toolOutput", title), theme.fg(color, outcome), theme, width);
 	});
 	return { icon, texts };
 }
@@ -343,6 +353,16 @@ class Header implements Component {
 				}
 				return styled + muted(text.slice(from));
 			}));
+			// A successful handoff means the foreground wait ended, not the command.
+			const state = calls[0]!;
+			if (name === "bash" && state.result && !state.isPartial && !state.result.isError) {
+				const transfer = asBashTransfer((state.result.details as { background?: unknown } | undefined)?.background);
+				if (transfer) {
+					icon = theme.fg("warning", "!");
+					const outcome = stillRunning(transfer.reason === "steer", transfer.timeoutSeconds);
+					texts[0] = withOutcome(texts[0] ?? "", theme.fg("warning", outcome), theme, width - indent.length);
+				}
+			}
 		} else if (wait) {
 			texts = wait.texts;
 		} else if (name === "write") {

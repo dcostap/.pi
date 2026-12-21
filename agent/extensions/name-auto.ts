@@ -5,6 +5,7 @@
  * - Automatic: after the first run of an unnamed session. While the model reports
  *   that the subject is still unknown, it tries again after later runs.
  * - Manual: `/name_auto [guidance]` renames now with the same code, also while the agent works.
+ * - `/name_auto off` and `/name_auto on` persist the automatic naming preference for this session.
  * A name that the user sets with `/name` (or `--name`, as subagents do) is never replaced automatically.
  */
 
@@ -15,6 +16,7 @@ import { FAST_CHEAP_ROLE, getModelRoleRequestOptions, resolveModelRole } from ".
 const COMMAND = "name_auto";
 const STATUS_KEY = "name-auto";
 const STATE_TYPE = "name-auto";
+const SWITCH_TYPE = "name-auto-switch";
 
 const OUTPUT_MAX_TOKENS = 80;
 const MAX_NAME_CHARS = 72;
@@ -179,14 +181,16 @@ export function parseSuggestion(raw: string): Suggestion {
 	return { name: sanitizeName(raw), needsRefinement: false };
 }
 
-function latestState(ctx: ExtensionContext): NameState | undefined {
+function latestCustom<T>(ctx: ExtensionContext, customType: string): T | undefined {
 	const entries = ctx.sessionManager.getEntries();
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i] as any;
-		if (entry.type === "custom" && entry.customType === STATE_TYPE) return entry.data as NameState;
+		const entry = entries[i];
+		if (entry.type === "custom" && entry.customType === customType) return entry.data as T;
 	}
 	return undefined;
 }
+
+const latestState = (ctx: ExtensionContext) => latestCustom<NameState>(ctx, STATE_TYPE);
 
 function isTemporary(currentName: string | undefined, state: NameState | undefined): boolean {
 	return Boolean(currentName) && state?.name === currentName && state.needsRefinement;
@@ -206,6 +210,7 @@ async function suggestName(
 	signal: AbortSignal,
 ): Promise<Suggestion | null> {
 	const fastModel = await resolveModelRole(ctx, FAST_CHEAP_ROLE);
+	if (signal.aborted) return null;
 	if (!fastModel.ok) throw new Error(fastModel.loudMessage);
 
 	const context = buildNamingContext(sectionsFromBranch(ctx.sessionManager.getBranch()));
@@ -234,11 +239,13 @@ async function suggestName(
 }
 
 export default function nameAutoExtension(pi: ExtensionAPI) {
-	let pending = false;
+	let autoEnabled = true;
 	let autoRun: { controller: AbortController; done: Promise<void> } | undefined;
 	let manualRun: AbortController | undefined;
-	// One failure stops automatic naming for this session, so a broken model setup does not warn on every run.
-	let autoFailed = false;
+
+	pi.on("session_start", (_event, ctx) => {
+		autoEnabled = latestCustom<{ off: boolean }>(ctx, SWITCH_TYPE)?.off !== true;
+	});
 
 	const apply = (suggestion: Suggestion, attempt: number) => {
 		if (suggestion.name !== pi.getSessionName()) pi.setSessionName(suggestion.name);
@@ -246,12 +253,11 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 	};
 
 	pi.on("agent_settled", (event, ctx) => {
-		if (event.aborted || pending || autoFailed) return;
+		if (event.aborted || !autoEnabled || autoRun || manualRun) return;
 		const currentName = pi.getSessionName();
 		const state = latestState(ctx);
 		if (!shouldAutoName(currentName, state)) return;
 
-		pending = true;
 		const controller = new AbortController();
 		const attempt = currentName ? (state?.attempt ?? 0) + 1 : 1;
 		// Fire and forget: naming must not delay the next run.
@@ -262,13 +268,13 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 			})
 			.catch((error) => {
 				if (controller.signal.aborted) return;
-				autoFailed = true;
+				// Pause until /name_auto on or reload, without saving a model failure as a preference.
+				autoEnabled = false;
 				const message = error instanceof Error ? error.message : String(error);
 				if (ctx.hasUI) ctx.ui.notify(message.includes("MODEL PROBLEM") ? message : `Auto-naming failed: ${message}`, "warning");
 			})
 			.finally(() => {
 				autoRun = undefined;
-				pending = false;
 			});
 		autoRun = { controller, done };
 	});
@@ -279,9 +285,18 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand(COMMAND, {
-		description: "Ask the configured fast cheap model for a short session name and set it",
+		description: "Name this session now [guidance], or turn automatic naming off/on",
 		// Runs at once, also while the agent works, and uses the transcript as it is now.
 		handler: async (args, ctx) => {
+			const toggle = args.trim().toLowerCase();
+			if (toggle === "off" || toggle === "on") {
+				autoEnabled = toggle === "on";
+				if (!autoEnabled) autoRun?.controller.abort();
+				pi.appendEntry(SWITCH_TYPE, { off: !autoEnabled });
+				ctx.ui.notify(`Automatic naming ${toggle} for this session`, "info");
+				return;
+			}
+
 			if (!ctx.hasUI) {
 				ctx.ui.notify("/name_auto requires interactive or RPC UI mode", "error");
 				return;
@@ -292,12 +307,11 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 				autoRun.controller.abort();
 				await autoRun.done;
 			}
-			if (pending) {
+			if (manualRun || autoRun) {
 				ctx.ui.notify("A naming request is already running", "warning");
 				return;
 			}
 
-			pending = true;
 			const controller = new AbortController();
 			manualRun = controller;
 			ctx.ui.setStatus(STATUS_KEY, ctx.ui.theme.fg("accent", "naming…"));
@@ -316,7 +330,6 @@ export default function nameAutoExtension(pi: ExtensionAPI) {
 				const message = error instanceof Error ? error.message : String(error);
 				ctx.ui.notify(message.includes("MODEL PROBLEM") ? message : `/name_auto failed: ${message}`, "error");
 			} finally {
-				pending = false;
 				manualRun = undefined;
 				ctx.ui.setStatus(STATUS_KEY, undefined);
 			}

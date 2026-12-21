@@ -27,7 +27,7 @@ This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan 
 
 Gemini keeps a checklist with `agy`'s native `update_steps` tool. Each call sends the full list again, with each step `pending`, `in_progress` or `done`.
 
-- A widget above the editor shows the newest list of the branch until every step is done. A rewind or a resume shows the list of that branch.
+- While an Antigravity model is selected, a widget above the editor shows the branch's latest unfinished checklist. Switching providers hides it. Switching back, rewinding or resuming restores the current branch's list unless every step is done.
 - With the `tool-rows` extension, each call shows as one `steps` row with the progress and the current step, for example `steps 2/6 Split hot and cold stage Entry fields`.
 - The bridge sends the progress as a `todo:status` event. So the parent of a Gemini subagent sees its current step, as with the `todo` extension.
 

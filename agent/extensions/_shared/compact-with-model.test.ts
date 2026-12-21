@@ -86,11 +86,13 @@ function setup() {
 	const global = model("global");
 	const commands = new Map<string, any>();
 	const events = new Map<string, any[]>();
+	const entries: any[] = [];
 	const notices: string[] = [];
 	const defaultCalls: any[] = [];
 	const settings: any = { defaultThinkingLevel: "high", modelThinkingLevels: { "test/chosen": "low" } };
 	const state = {
-		chat, chosen, global, notices, defaultCalls, settings,
+		chat, chosen, global, notices, defaultCalls, settings, entries,
+		sessionId: "original",
 		selection: "test/chosen" as string | undefined,
 		idle: true,
 		auth: { ok: true, apiKey: "chosen-key", headers: { test: "header" }, env: { TEST: "value" } } as any,
@@ -134,6 +136,7 @@ function setup() {
 	};
 	const ctx: any = {
 		mode: "rpc", hasUI: true, model: chat, thinkingLevel: "max",
+		sessionManager: { getSessionId: () => state.sessionId, getEntries: () => entries },
 		scopedModels: [{ model: chosen }, { model: chat }],
 		isIdle: () => state.idle,
 		modelRegistry: {
@@ -194,6 +197,7 @@ function setup() {
 		},
 	};
 	const pi: any = {
+		appendEntry: (customType: string, data: unknown) => entries.push({ type: "custom", customType, data }),
 		on: (name: string, handler: any) => events.set(name, [...(events.get(name) ?? []), handler]),
 		events: { on: () => {}, emit: () => {} },
 		registerCommand: (name: string, definition: any) => commands.set(name, definition),
@@ -236,6 +240,67 @@ test("overrides the global compaction model without saving the selection", async
 	assert.equal(response.compaction, result);
 	assert.equal(calls[1][1], state.global);
 	assert.equal(calls[1][6], "off");
+});
+
+test("session choice survives resume, not a fork, and overrides global until cleared", async () => {
+	const { state } = setup();
+	state.setGlobal();
+	const before = readFileSync(configPath, "utf8");
+	await state.command("session-compaction-model", "set test/chosen");
+	await state.command("session-compaction-model", "set test/missing");
+	assert.equal(state.entries.length, 1);
+	assert.equal(state.compactCount, 0);
+	for (const reason of ["manual", "threshold", "overflow"]) {
+		await state.emit("session_before_compact", state.event(reason));
+		assert.equal(calls.at(-1)?.[1], state.chosen);
+	}
+	state.sessionId = "fork";
+	await state.emit("session_start", { reason: "fork" });
+	await state.emit("session_before_compact", state.event());
+	assert.equal(calls.at(-1)?.[1], state.global);
+	state.sessionId = "original";
+	await state.emit("session_start", { reason: "resume" });
+	await state.command("session-compaction-model", "status");
+	assert.match(state.notices.at(-1)!, /test\/chosen/);
+	await state.command("session-compaction-model", "off");
+	await state.emit("session_before_compact", state.event());
+	assert.equal(calls.at(-1)?.[1], state.global);
+	assert.equal(readFileSync(configPath, "utf8"), before);
+});
+
+test("one-shot choice takes precedence once, session errors never fall back", async () => {
+	const { state } = setup();
+	state.setGlobal();
+	writeFileSync(configPath, "invalid json");
+	await state.command("session-compaction-model", "set test/chosen");
+	state.selection = "test/chat";
+	await state.command();
+	assert.equal(calls[0][1], state.chat);
+	generationError = new Error("Provider failed");
+	assert.deepEqual(await state.emit("session_before_compact", state.event("threshold")), { cancel: true });
+	assert.equal(calls[1][1], state.chosen);
+	assert.match(state.notices.at(-1)!, /test\/chosen failed: Provider failed/);
+	generationError = undefined;
+	await state.emit("session_before_compact", state.event());
+	assert.equal(calls[2][1], state.chosen);
+});
+
+test("session picker saves, cancels and clears without creating a global config", async () => {
+	const { state, ctx } = setup();
+	ctx.mode = "tui";
+	await state.command("session-compaction-model");
+	state.interact = (picker) => {
+		assert.match(picker.render(80).join("\n"), /Current: test\/chosen/);
+		picker.handleInput("\x1b");
+	};
+	await state.command("session-compaction-model");
+	assert.equal(state.entries.length, 1);
+	await state.emit("session_before_compact", state.event());
+	assert.equal(calls[0][1], state.chosen);
+	state.interact = (picker) => picker.handleInput("\r");
+	await state.command("session-compaction-model", "pick off");
+	assert.equal(await state.emit("session_before_compact", state.event()), undefined);
+	assert.throws(() => readFileSync(configPath), { code: "ENOENT" });
 });
 
 test("does not read the global config for a one-time selection", async () => {

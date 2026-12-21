@@ -9,8 +9,8 @@
  *  3) Switch pi to the fork. Pi rebuilds tools, resources, and ctx.cwd for the target directory
  *  4) Trash the old session file
  *
- * The agent uses the move_session tool. The tool queues the same command, which waits for the
- * agent's turn to end, moves the session, and then lets the agent continue in the target.
+ * The move_session tool schedules the command at agent_settled so Pi waits for the handoff
+ * before accepting another prompt on the main input loop.
  *
  * Usage:
  *   /move-session <targetCwd>
@@ -177,12 +177,10 @@ function reportTerminalDirectory(directory: string): void {
 export default function (pi: ExtensionAPI) {
     // From a move_session call until the run ends, no other tool may run in the old directory.
     let blockOtherTools = false;
-    // The run's abort signal of an agent-requested move. Only those moves continue the agent afterwards.
-    let agentMoveSignal: AbortSignal | undefined;
-    let waitingForMove = false;
+    let pendingMove: { targetCwd: string; signal?: AbortSignal } | undefined;
     const clearMoveWait = () => {
-        if (!waitingForMove) return;
-        waitingForMove = false;
+        if (!pendingMove) return;
+        pendingMove = undefined;
         pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: null });
     };
     // Release the wait while the old session can still send events.
@@ -196,6 +194,17 @@ export default function (pi: ExtensionAPI) {
     });
     pi.on("agent_end", async () => {
         blockOtherTools = false;
+    });
+    pi.on("agent_settled", ({ aborted }, ctx) => {
+        if (!pendingMove) return;
+        if (aborted || pendingMove.signal?.aborted) {
+            clearMoveWait();
+            ctx.ui.notify("Session move cancelled because the agent turn was aborted", "warning");
+            return;
+        }
+        // Pi awaits commands sent from agent_settled as part of the original prompt.
+        // Dispatching from execute() instead lets the TUI submit input to a disposed session.
+        pi.sendUserMessage(`/move-session ${pendingMove.targetCwd}`, { expandPromptTemplates: true });
     });
 
     const resolveTargetCwd = async (rawTargetCwd: string, cwd: string): Promise<string> => {
@@ -255,12 +264,9 @@ export default function (pi: ExtensionAPI) {
                 throw error;
             }
 
-            agentMoveSignal = signal ?? new AbortController().signal;
+            pendingMove = { targetCwd, signal };
             // Anvil shows Pi as working from the end of this turn until the turn in the target starts.
-            waitingForMove = true;
             pi.events.emit(ANVIL_WAITING, { source: "move-session", waiting: "the session move" });
-            // Runs the command now. The command waits until this run ends.
-            pi.sendUserMessage(`/move-session ${targetCwd}`, { expandPromptTemplates: true });
             return {
                 content: [{ type: "text", text: `Session move to ${targetCwd} is queued. You continue in ${targetCwd}.` }],
                 details: { targetCwd },
@@ -293,15 +299,8 @@ export default function (pi: ExtensionAPI) {
     });
 
     const moveSession = async (args: string, ctx: ExtensionCommandContext) => {
-        const moveSignal = agentMoveSignal;
-        agentMoveSignal = undefined;
-        const continueAgent = moveSignal !== undefined;
+        const continueAgent = pendingMove?.targetCwd === args.trim();
         await ctx.waitForIdle();
-
-        if (moveSignal?.aborted) {
-            ctx.ui.notify("Session move cancelled because the agent turn was aborted", "warning");
-            return;
-        }
 
         const rawTargetCwd = args.trim();
         if (!rawTargetCwd) {

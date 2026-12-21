@@ -5,6 +5,7 @@
 !.gitignore
 !.gitattributes
 !/AGENTS.md
+!/README.md
 !/package.json
 !/bun.lock
 !/test-extensions.sh
@@ -52,6 +53,7 @@ agent/extensions/**/build/
 agent/extensions/**/coverage/
 agent/extensions/**/.cache/
 agent/extensions/**/.turbo/
+agent/extensions/apply-patch/rust/target/
 
 # Per-machine Pi auth/secrets
 agent/auth.json

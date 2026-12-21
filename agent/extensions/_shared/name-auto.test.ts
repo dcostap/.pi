@@ -61,10 +61,10 @@ for (const selectedProvider of ["claude-bridge", "anthropic", "openai-codex"]) {
 	});
 }
 
-function harness({ name, replies }: { name?: string; replies: string[] }) {
+function harness({ name, replies }: { name?: string; replies: string[] }, savedEntries?: any[]) {
 	const handlers = new Map<string, any>();
 	let command: any;
-	const entries: any[] = [
+	const entries: any[] = savedEntries ?? [
 		{ type: "message", message: { role: "user", content: "Fix naming requests" } },
 		{ type: "message", message: { role: "assistant", content: [{ type: "thinking", thinking: "hidden" }, { type: "text", text: "Done." }] } },
 	];
@@ -101,6 +101,7 @@ function harness({ name, replies }: { name?: string; replies: string[] }) {
 		setSessionName: (next: string) => { state.name = next; },
 		appendEntry: (customType: string, data: unknown) => { entries.push({ type: "custom", customType, data }); },
 	} as any);
+	handlers.get("session_start")({}, ctx);
 	return state;
 }
 
@@ -143,6 +144,39 @@ test("name_auto asks to keep a name that is not temporary", async () => {
 	await h.command("");
 	assert.match(h.requests[0].context.messages[0].content[0].text, /Current name: "My own name". Keep it unchanged/);
 	assert.equal(h.name, "My own name");
+});
+
+test("name_auto off survives a reload until on", async () => {
+	const first = harness({ replies: [] });
+	await first.command("off");
+	const h = harness({ replies: ['{"name": "Login bug fix", "needsRefinement": false}'] }, first.entries);
+	await h.settle();
+	assert.equal(h.requests.length, 0);
+	assert.equal(h.name, undefined);
+	await h.command("on");
+	await h.settle();
+	assert.equal(h.name, "Login bug fix");
+});
+
+test("name_auto on allows another attempt after an automatic failure", async () => {
+	const h = harness({ replies: ["", "Login bug fix"] });
+	await h.settle();
+	await h.settle();
+	assert.equal(h.errors.length, 1);
+	assert.equal(h.requests.length, 1);
+	await h.command("on");
+	await h.settle();
+	assert.equal(h.name, "Login bug fix");
+});
+
+test("name_auto off during model lookup skips the request but still allows manual naming", async () => {
+	const h = harness({ replies: ["Login bug fix"] });
+	const settling = h.settle();
+	await h.command("off");
+	await settling;
+	assert.equal(h.requests.length, 0);
+	await h.command("focus on login");
+	assert.equal(h.name, "Login bug fix");
 });
 
 test("does not rename a named session such as a subagent", async () => {

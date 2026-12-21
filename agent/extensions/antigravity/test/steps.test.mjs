@@ -14,6 +14,7 @@ function setup(branch = []) {
 	registerSteps({ on: (name, fn) => { handlers[name] = fn; }, events: { emit: (_name, event) => statuses.push(event.status) } });
 	const ctx = {
 		hasUI: true,
+		model: { provider: "antigravity", id: "gemini-4-neon" },
 		sessionManager: { getBranch: () => branch.map((message) => ({ type: "message", message })) },
 		ui: { setWidget: (_key, factory) => { widget = factory?.(undefined, theme); } },
 	};
@@ -47,6 +48,31 @@ const tests = {
 		branch.pop();
 		s.handlers.session_tree({}, s.ctx);
 		assert.deepEqual(s.lines(), [" Steps 0/1", "   ○ Old"]);
+	},
+	"switching providers clears Gemini progress and switching back restores it"() {
+		const steps = message(call([{ status: "in_progress", title: "Edit" }]));
+		const s = setup([steps]);
+		const neon = s.ctx.model;
+		s.handlers.session_start({}, s.ctx);
+		assert.deepEqual(s.lines(), [" Steps 0/1", "   ▶ Edit"]);
+		s.ctx.model = { provider: "openai-codex", id: "gpt-6.3-astra" };
+		s.handlers.model_select({ model: s.ctx.model }, s.ctx);
+		assert.equal(s.lines(), undefined);
+		assert.equal(s.statuses.at(-1), undefined);
+		s.end(steps); // A final message from the old turn can arrive after the switch.
+		assert.equal(s.lines(), undefined);
+		s.ctx.model = neon;
+		s.handlers.model_select({ model: neon }, s.ctx);
+		assert.deepEqual(s.lines(), [" Steps 0/1", "   ▶ Edit"]);
+		assert.equal(s.statuses.at(-1).current.text, "Edit");
+	},
+	"resume and tree navigation on another provider ignore Gemini steps"() {
+		const s = setup([message(call([{ status: "pending", title: "Old" }]))]);
+		s.ctx.model = { provider: "openai-codex", id: "gpt-6.3-astra" };
+		s.handlers.session_start({ reason: "resume" }, s.ctx);
+		s.handlers.session_tree({}, s.ctx);
+		assert.equal(s.lines(), undefined);
+		assert.deepEqual(s.statuses, []);
 	},
 	"a long list folds its first done steps"() {
 		const s = setup();

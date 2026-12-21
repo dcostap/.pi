@@ -41,10 +41,12 @@ Pi saves recordings under `~/.pi/agent/audio-input/recordings/` and plain text t
 
 ## Install on another PC
 
-Install Node.js, FFmpeg, FFprobe and FFplay. Pi uses FFprobe to skip WebM files that contain video. Run these commands in Git Bash from the `.pi` repository:
+Install Node.js and [an FFmpeg build](https://www.gyan.dev/ffmpeg/builds/) with `ffmpeg`, `ffprobe`, and `ffplay`. On Windows, use `winget install --id Gyan.FFmpeg --exact` if you need the full build. If only `ffplay` is missing, add `ffplay.exe` to a folder on `PATH` without replacing the other tools. Pi uses it for the start and stop tones. Check all three with `-version` from Pi's shell.
+
+Run these commands in Git Bash from the `.pi` repository. Skip `npm ci` if the extension dependencies work. Skip the download if the installed model has the SHA-256 shown below.
 
 ```bash
-npm ci --prefix agent/extensions/audio-input --ignore-scripts
+npm ci --prefix agent/extensions/audio-input --ignore-scripts --include=optional
 mkdir -p agent/audio-input
 file=whisper-large-v3-Q4_K_M.gguf
 curl -fL "https://huggingface.co/handy-computer/whisper-large-v3-gguf/resolve/274ad1d1cf680b7ee53cc70f78461394cd3a344b/$file" -o "agent/audio-input/$file.part" &&
@@ -53,3 +55,5 @@ mv "agent/audio-input/$file.part" "agent/audio-input/$file"
 ```
 
 Each uncached transcription starts a low-priority Node.js process. `transcribe-cpp` selects an accelerator or the CPU. The process exits after transcription to release model memory. Recording alone does not load Whisper.
+
+Keep npm's optional packages enabled. They include the native recorder and Whisper binaries. On Windows, this Whisper version needs x64 Node.js.
