@@ -11,14 +11,14 @@ const record = (extra: object = {}): any => ({
 	...extra,
 });
 
-function managerWithFailingAttempts() {
+function managerWithFailingAttempts(onSettled?: (manager: SubagentManager, agent: any) => void, error: string | undefined = "fetch failed") {
 	const attempts: string[] = [];
 	const manager = new SubagentManager(process.cwd(), { enabled: false, reserveTokens: 0 }, undefined, ((agent: any, _cwd: string, onEvent: (event: any) => void) => ({
 		stderr: "",
 		start() { attempts.push("start"); },
 		waitForExit: () => new Promise(() => {}),
 		async send(method: string) {
-			if (method === "prompt") queueMicrotask(() => { agent.error = "fetch failed"; onEvent({ type: "agent_settled" }); });
+			if (method === "prompt") queueMicrotask(() => { agent.error = error; onEvent({ type: "agent_settled" }); onSettled?.(manager, agent); });
 			return {};
 		},
 		async terminate() {},
@@ -39,6 +39,24 @@ test("a stop request during the retry delay ends the run at once", async () => {
 	expect(agent).toMatchObject({ state: "cold", lastOutcome: "stopped" });
 	await Bun.sleep(1200);
 	expect(attempts).toEqual(["start"]);
+});
+
+test("a stop request at the moment an attempt fails prevents the retry", async () => {
+	let stopping: Promise<unknown> | undefined;
+	const { agent, attempts } = managerWithFailingAttempts((manager, record) => { stopping ??= manager.stop([record.id]); });
+	while (!stopping) await Bun.sleep(1);
+	await stopping;
+	expect(agent).toMatchObject({ state: "cold", lastOutcome: "stopped" });
+	await Bun.sleep(1200);
+	expect(attempts).toEqual(["start"]);
+});
+
+test("a stop request at the moment a run succeeds keeps its result", async () => {
+	let stopping: Promise<unknown> | undefined;
+	const { agent } = managerWithFailingAttempts((manager, record) => { stopping ??= manager.stop([record.id]); }, "");
+	while (!stopping) await Bun.sleep(1);
+	await stopping;
+	expect(agent).toMatchObject({ state: "cold", lastOutcome: "completed" });
 });
 
 test("a transient failure still starts another attempt", async () => {

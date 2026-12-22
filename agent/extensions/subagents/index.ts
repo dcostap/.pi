@@ -1285,6 +1285,7 @@ export class SubagentManager {
 			let attemptUsedTool = false;
 			let resolveCompleted!: () => void;
 			const completedPromise = new Promise<void>((resolve) => { resolveCompleted = resolve; });
+			const shouldRetry = () => !record.stopRequested && !attemptUsedTool && isTransientFailure(record.error) && attempt <= MAX_RETRIES;
 			const client = this.createClient(record, this.cwd, (event) => {
 				if (event.type === "tool_execution_start") attemptUsedTool = true;
 				const changed = this.applyEvent(record, event);
@@ -1294,7 +1295,15 @@ export class SubagentManager {
 						addActivity(record, "parked while managed child work continues");
 						this.emit({ kind: "changed", id: record.id });
 					} else {
-						record.settling = true;
+						// agent_settled is the session-level terminal boundary. If the
+						// final assistant message succeeded, any earlier provider error
+						// was recovered even if that success was only visible via
+						// agent_end rather than message_end.
+						if (record.lastAssistantStopReason === "stop" || record.lastAssistantStopReason === "toolUse") {
+							record.error = undefined;
+						}
+						// stop() only waits for a settling run. A run that will retry must still accept a stop request.
+						record.settling = !shouldRetry();
 						resolveCompleted();
 					}
 				}
@@ -1331,16 +1340,7 @@ export class SubagentManager {
 				} catch {}
 				const winner = await Promise.race([completedPromise.then(() => "completed" as const), exitPromise.then(() => "exit" as const)]);
 				if (winner === "completed") {
-					// agent_settled is the session-level terminal boundary. If the
-					// final assistant message succeeded, any earlier provider error
-					// was recovered even if that success was only visible via
-					// agent_end rather than message_end.
-					if (record.lastAssistantStopReason === "stop" || record.lastAssistantStopReason === "toolUse") {
-						record.error = undefined;
-					}
-					if (!record.stopRequested && !attemptUsedTool && isTransientFailure(record.error) && attempt <= MAX_RETRIES) {
-						// The run is not settling after all. A stop request must end it before the next attempt.
-						record.settling = false;
+					if (shouldRetry()) {
 						record.client = undefined;
 						record.error = undefined;
 						await client.terminate();
