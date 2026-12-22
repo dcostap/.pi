@@ -1949,7 +1949,7 @@ export default function (pi: ExtensionAPI) {
 			activeEditor = new SelectionEditor(
 				inlinePromptCandidates,
 				text => ctx.ui.theme.fg("accent", text),
-				text => ctx.ui.theme.fg("dim", text),
+				text => ctx.ui.theme.fg("mdLink", text), // the theme's blue
 				tui,
 				theme,
 				kb,
