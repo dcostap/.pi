@@ -2,8 +2,9 @@
  * Startup Frontpage Extension
  *
  * Owns the visual startup header: branded Pi art beside a small Git overview of
- * the cwd. It shows the current branch with its latest commits, then the most
- * recently active other branches and the worktree folder each is checked out in.
+ * the cwd. It shows the current branch with its latest commits, then the other
+ * branches: every one checked out in a worktree, plus the most recently active.
+ * Checked-out branches show how far they are from the local main branch.
  */
 
 import { execFile } from "node:child_process";
@@ -11,6 +12,8 @@ import { basename } from "node:path";
 
 import { VERSION, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+
+import { MAIN_BRANCH_REFS } from "./_shared/git-worktree.ts";
 
 const MAX_COMMITS = 4;
 const MAX_OTHER_BRANCHES = 4;
@@ -23,6 +26,11 @@ export interface Commit {
 	time: number;
 }
 
+export interface Divergence {
+	ahead: number;
+	behind: number;
+}
+
 export interface Branch {
 	name: string;
 	time: number;
@@ -30,12 +38,15 @@ export interface Branch {
 	track: string;
 	/** Folder of the worktree this branch is checked out in, if any. */
 	worktree?: string;
+	/** Distance from the main branch, for checked-out branches other than main. */
+	divergence?: Divergence;
 }
 
 export interface GitOverview {
 	/** Current branch name, or undefined for a detached HEAD. */
 	branch?: string;
 	track: string;
+	divergence?: Divergence;
 	commits: Commit[];
 	/** Other local branches, most recently committed first. */
 	others: Branch[];
@@ -67,7 +78,17 @@ export function formatTrack(track: string): string {
 	return [ahead && `↑${ahead}`, behind && `↓${behind}`].filter(Boolean).join(" ");
 }
 
-export function parseGitOverview(currentBranch: string, logOutput: string, refsOutput: string): GitOverview {
+function parseDivergence(aheadBehind: string): Divergence | undefined {
+	const match = /^(\d+) (\d+)$/.exec(aheadBehind);
+	return match ? { ahead: Number(match[1]), behind: Number(match[2]) } : undefined;
+}
+
+export function parseGitOverview(
+	currentBranch: string,
+	logOutput: string,
+	refsOutput: string,
+	mainBranch?: string,
+): GitOverview {
 	const commits = logOutput.split("\n").filter(Boolean).map((line) => {
 		const [hash = "", time = "0", subject = ""] = line.split(SEP);
 		return { hash, time: Number(time) * 1000, subject };
@@ -75,12 +96,15 @@ export function parseGitOverview(currentBranch: string, logOutput: string, refsO
 
 	const branchName = currentBranch.trim() || undefined;
 	let track = "";
+	let currentDivergence: Divergence | undefined;
 	const others: Branch[] = [];
 	for (const line of refsOutput.split("\n")) {
 		if (!line) continue;
-		const [name = "", time = "0", rawTrack = "", worktreePath = ""] = line.split(SEP);
+		const [name = "", time = "0", rawTrack = "", worktreePath = "", aheadBehind = ""] = line.split(SEP);
+		const divergence = worktreePath && name !== mainBranch ? parseDivergence(aheadBehind) : undefined;
 		if (name === branchName) {
 			track = formatTrack(rawTrack);
+			currentDivergence = divergence;
 			continue;
 		}
 		others.push({
@@ -88,15 +112,22 @@ export function parseGitOverview(currentBranch: string, logOutput: string, refsO
 			time: Number(time) * 1000,
 			track: formatTrack(rawTrack),
 			worktree: worktreePath ? basename(worktreePath) : undefined,
+			divergence,
 		});
 	}
 
-	return { branch: branchName, track, commits, others };
+	return { branch: branchName, track, divergence: currentDivergence, commits, others };
 }
 
-async function loadGitOverview(cwd: string): Promise<GitOverview | undefined> {
-	const inside = await git(["rev-parse", "--is-inside-work-tree"], cwd);
+export async function loadGitOverview(cwd: string): Promise<GitOverview | undefined> {
+	const [inside, mainBranches] = await Promise.all([
+		git(["rev-parse", "--is-inside-work-tree"], cwd),
+		git(["for-each-ref", "--format=%(refname:lstrip=2)", ...MAIN_BRANCH_REFS], cwd),
+	]);
 	if (inside.trim() !== "true") return undefined;
+	const mainBranch = mainBranches.split("\n")[0] || undefined;
+	// Git rejects the whole command if the branch to compare with does not exist.
+	const aheadBehind = mainBranch ? `%(ahead-behind:refs/heads/${mainBranch})` : "";
 
 	const [currentBranch, log, refs] = await Promise.all([
 		git(["branch", "--show-current"], cwd),
@@ -104,11 +135,11 @@ async function loadGitOverview(cwd: string): Promise<GitOverview | undefined> {
 		git([
 			"for-each-ref",
 			"--sort=-committerdate",
-			`--format=%(refname:short)${SEP}%(committerdate:unix)${SEP}%(upstream:track)${SEP}%(worktreepath)`,
+			`--format=%(refname:lstrip=2)${SEP}%(committerdate:unix)${SEP}%(upstream:track)${SEP}%(worktreepath)${SEP}${aheadBehind}`,
 			"refs/heads",
 		], cwd),
 	]);
-	return parseGitOverview(currentBranch, log, refs);
+	return parseGitOverview(currentBranch, log, refs, mainBranch);
 }
 
 export function formatAge(timestamp: number, nowMs: number): string {
@@ -125,16 +156,26 @@ export function formatAge(timestamp: number, nowMs: number): string {
 	return `${Math.floor(days / 365)}y`;
 }
 
+function formatDivergence(divergence: Divergence | undefined, theme: Theme): string {
+	if (!divergence) return "";
+	const { ahead, behind } = divergence;
+	if (ahead === 0 && behind === 0) return `  ${theme.fg("dim", "up to date")}`;
+	const parts: string[] = [];
+	if (behind > 0) parts.push(theme.fg("warning", `${behind} behind`));
+	if (ahead > 0) parts.push(theme.fg("dim", `${ahead} ahead`));
+	return `  ${parts.join(theme.fg("dim", ", "))}`;
+}
+
 /** Tree rows below the cwd: current branch with its commits, then other branches. */
 export function overviewRows(overview: GitOverview, theme: Theme, nowMs: number): Row[] {
-	const shown = overview.others.slice(0, MAX_OTHER_BRANCHES);
+	const shown = overview.others.filter((branch, index) => branch.worktree || index < MAX_OTHER_BRANCHES);
 	const hidden = overview.others.length - shown.length;
 	const topLevelCount = 1 + shown.length + (hidden > 0 ? 1 : 0);
 	const branchPrefix = (index: number) => theme.fg("dim", index === topLevelCount - 1 ? "└─ " : "├─ ");
 	const track = (value: string) => value ? `  ${theme.fg("warning", value)}` : "";
 
 	const current = overview.branch ?? "detached HEAD";
-	const rows: Row[] = [{ content: `${branchPrefix(0)}${theme.bold(theme.fg("accent", current))}${track(overview.track)}` }];
+	const rows: Row[] = [{ content: `${branchPrefix(0)}${theme.bold(theme.fg("accent", current))}${track(overview.track)}${formatDivergence(overview.divergence, theme)}` }];
 
 	const commitIndent = topLevelCount > 1 ? "│  " : "   ";
 	overview.commits.forEach((commit, index) => {
@@ -148,7 +189,7 @@ export function overviewRows(overview: GitOverview, theme: Theme, nowMs: number)
 	shown.forEach((branch, index) => {
 		const worktree = branch.worktree ? `  ${theme.fg("dim", branch.worktree)}` : "";
 		rows.push({
-			content: `${branchPrefix(index + 1)}${branch.name}${track(branch.track)}${worktree}`,
+			content: `${branchPrefix(index + 1)}${branch.name}${track(branch.track)}${formatDivergence(branch.divergence, theme)}${worktree}`,
 			age: formatAge(branch.time, nowMs),
 		});
 	});

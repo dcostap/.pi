@@ -77,8 +77,10 @@ function harness(idle = false) {
 	const messages: Array<{ message: any; options: any }> = [];
 	const notices: string[] = [];
 	const statuses: Array<string | undefined> = [];
+	const holds: Array<string | null> = [];
 	let tool: any;
 	const pi = {
+		events: { emit(name: string, data: any) { if (name === "anvil:agent-hold") holds.push(data.hold); } },
 		registerCommand(name: string, command: { handler: Handler }) { commands.set(name, command); },
 		registerTool(value: any) { tool = value; },
 		on(name: string, handler: Handler) { handlers.set(name, handler); },
@@ -97,7 +99,7 @@ function harness(idle = false) {
 	};
 	sshSessionExtension(pi as any);
 	return {
-		ctx, messages, notices, statuses,
+		ctx, messages, notices, statuses, holds,
 		setIdle(value: boolean) { idle = value; },
 		connect: (target = "dario@server") => commands.get("ssh-connect")!.handler(target, ctx),
 		command: (name: string, args = "") => commands.get(name)!.handler(args, ctx),
@@ -118,6 +120,16 @@ describe("SSH connection setup", () => {
 			expect(h.messages[0].options).toEqual({ deliverAs: "steer" });
 			expect(h.messages[0].message.content).toContain("The user authorized SSH access");
 			expect(await h.list()).toContain("Target: dario@server:22");
+		} finally { await h.shutdown(); }
+	});
+
+	test("tells Anvil to keep Pi loaded while a connection is open", async () => {
+		const h = harness();
+		try {
+			await h.connect();
+			expect(h.holds.at(-1)).toBe("1 SSH connection");
+			await h.command("ssh-disconnect");
+			expect(h.holds.at(-1)).toBeNull();
 		} finally { await h.shutdown(); }
 	});
 

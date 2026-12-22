@@ -86,18 +86,30 @@ describe("snapshot collection", () => {
 		expect(calls.some((args) => args[0] === "diff")).toBe(false);
 	});
 
-	test("names a linked worktree but not the main checkout", async () => {
+	test("names a linked worktree and compares it with the local main branch", async () => {
 		const root = mkdtempSync(join(tmpdir(), "git-status-widget-"));
 		try {
 			const main = join(root, "main");
 			const linked = join(root, "task-tree");
 			const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "ignore" });
 			git("init", "-q", "-b", "main", main);
-			git("-C", main, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", "init");
+			const commit = (cwd: string, message: string) =>
+				git("-C", cwd, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "--allow-empty", "-m", message);
+			commit(main, "init");
 			git("-C", main, "worktree", "add", "-q", "-b", "task", linked);
 
-			expect((await collectGitSnapshot(main)).worktree).toBeUndefined();
-			expect(await collectGitSnapshot(join(linked))).toMatchObject({ worktree: "task-tree", branch: "task" });
+			commit(main, "main 1");
+			commit(main, "main 2");
+			commit(linked, "task 1");
+
+			const mainSnapshot = await collectGitSnapshot(main);
+			expect(mainSnapshot.worktree).toBeUndefined();
+			expect(mainSnapshot.divergence).toBeUndefined();
+			expect(await collectGitSnapshot(linked)).toMatchObject({
+				worktree: "task-tree",
+				branch: "task",
+				divergence: { main: "main", ahead: 1, behind: 2 },
+			});
 		} finally {
 			rmSync(root, { recursive: true, force: true });
 		}

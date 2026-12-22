@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { collectGitSnapshot, isAbortError, type GitSnapshot } from "./git.ts";
+import { collectGitSnapshot, isAbortError, type GitSnapshot, type MainDivergence } from "./git.ts";
 
 export const WIDGET_ID = "git-status-widget";
 export const EVENT_REFRESH_DELAY_MS = 500;
@@ -39,9 +39,16 @@ function countLabel(count: number, label: string) {
 	return `${count} ${label}${count === 1 ? "" : "s"}`;
 }
 
+function formatDivergence({ main, ahead, behind }: MainDivergence) {
+	if (behind === 0) return ahead === 0 ? `up to date with ${main}` : `${ahead} ahead of ${main}`;
+	const behindText = `${YELLOW}${behind} behind`;
+	return ahead === 0 ? `${behindText} ${main}` : `${behindText}${GRAY}, ${ahead} ahead of ${main}`;
+}
+
 export function formatSnapshot(snapshot: GitSnapshot) {
 	const worktree = snapshot.worktree ? `${YELLOW}worktree ${snapshot.worktree} ` : "";
 	const parts = [`${worktree}${GRAY} ${snapshot.branch}`];
+	if (snapshot.divergence) parts.push(formatDivergence(snapshot.divergence));
 	if (snapshot.conflictedCount > 0) parts.push(countLabel(snapshot.conflictedCount, "conflict"));
 	if (snapshot.stagedCount > 0) parts.push(`${snapshot.stagedCount} staged`);
 	parts.push(`${snapshot.unstagedCount} unstaged ${snapshot.unstagedCount === 1 ? "file" : "files"}`);

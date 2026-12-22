@@ -6,7 +6,7 @@ import selectionEditor, { cleanPromptSuggestion, extendsPrompt, suggestionCacheM
 
 function prompt() {
 	const events: Record<string, Function> = {};
-	selectionEditor({ on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [], registerCommand() {} } as any);
+	selectionEditor({ on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [], registerCommand() {}, events: { on() {} } } as any);
 	const tui = new TuiMainScreen({ rows: 40, columns: 100, write() {}, showCursor() {}, hideCursor() {}, stop() {} } as any);
 	let editor: any;
 	events.session_start({}, { ui: {
@@ -122,6 +122,7 @@ function setup(model: any = claude) {
 		on(key: string, handler: Function) { events[key] = handler; }, getCommands: () => [], getSettings: () => settings,
 		appendUsage: (u: any) => entries.push({ type: "usage", ...u }),
 		registerCommand(name: string, command: any) { events[name] = command.handler; },
+		events: { on(key: string, handler: Function) { events[key] = handler; } },
 	} as any);
 	const tui = new TuiMainScreen({ rows: 40, columns: 100, write() {}, showCursor() {}, hideCursor() {}, stop() {} } as any);
 	let editor: any;
@@ -272,6 +273,27 @@ test("cancelled suggestions still account for paid usage but never restore stale
 		assert.equal(s.entries.length, 1);
 		assert.match(s.notices[0], /Cache miss/);
 		assert.doesNotMatch(s.editor.render(60)[1], /commit it/);
+	} finally { s.close(); }
+});
+
+test("Anvil reads the suggestion that the editor shows", async () => {
+	const s = setup();
+	const shown = () => {
+		const request: { text?: string } = {};
+		s.events["prompt-suggestion:read"](request);
+		return request.text;
+	};
+	try {
+		assert.equal(shown(), undefined);
+		s.run();
+		await Bun.sleep(0);
+		assert.equal(shown(), "commit it");
+		s.editor.handleInput("x");
+		assert.equal(shown(), undefined);
+		s.editor.handleInput("\x7f");
+		assert.equal(shown(), "commit it");
+		s.events.before_agent_start({}, s.ctx);
+		assert.equal(shown(), undefined);
 	} finally { s.close(); }
 });
 

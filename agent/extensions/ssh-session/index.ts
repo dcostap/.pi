@@ -78,6 +78,9 @@ export default function sshSessionExtension(pi: ExtensionAPI) {
 				? `SSH: ${[...sessions.values()].map((session) => `${session.id} ${formatTargetLabel(session.target)}${session.rootShell ? " • root" : ""}`).join(", ")}`
 				: undefined,
 		);
+		// Anvil does not unload an idle Pi while it holds a connection that only the user can open again.
+		const count = sessions.size;
+		pi.events.emit("anvil:agent-hold", { source: "ssh-session", hold: count ? `${count} SSH ${count === 1 ? "connection" : "connections"}` : null });
 	};
 
 	const announce = (content: string, deliverAs: "steer" | "nextTurn" = "nextTurn") => {
