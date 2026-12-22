@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
 	collectGitSnapshot,
+	findGit,
 	parseNumstat,
 	parseStatusPorcelainV2,
 	runGit,
@@ -156,6 +157,14 @@ describe("snapshot collection", () => {
 		};
 		await collectGitSnapshot("C:/repo", { runGit: fakeRunGit });
 		expect(calls.some((args) => args[0] === "diff")).toBe(false);
+	});
+
+	test.if(process.platform === "win32")("starts the real Git, not the wrapper that opens a console", async () => {
+		const program = await findGit();
+		expect(program).toMatch(/[\\/]bin[\\/]git\.exe$/);
+		expect(program).not.toMatch(/[\\/]cmd[\\/]/);
+		expect(await runGit(["--version"], process.cwd())).toStartWith("git version");
+		await expect(runGit(["no-such-command"], process.cwd())).rejects.toThrow("no-such-command");
 	});
 
 	test("honors an already-aborted signal before spawning Git", async () => {

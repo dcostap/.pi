@@ -1,4 +1,6 @@
-import { execFile } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
+import { existsSync } from "node:fs";
+import { resolve } from "node:path";
 import { getLinkedWorktree } from "../_shared/git-worktree.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -45,34 +47,49 @@ export function isAbortError(error: unknown) {
 	return error instanceof Error && error.name === "AbortError";
 }
 
-export const runGit: GitRunner = (args, cwd, signal) =>
-	new Promise((resolvePromise, reject) => {
-		if (signal?.aborted) {
-			reject(abortError());
-			return;
-		}
+let gitProgram: Promise<string> | undefined;
 
-		execFile(
-			"git",
-			["--no-optional-locks", ...args],
-			{
-				cwd,
-				env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
-				encoding: "utf8",
-				maxBuffer: MAX_GIT_OUTPUT_BYTES,
-				signal,
-				timeout: DEFAULT_TIMEOUT_MS,
-				windowsHide: true,
-			},
-			(error, stdout) => {
-				if (error) {
-					reject(error);
-					return;
-				}
-				resolvePromise(stdout);
-			},
-		);
+// On Windows, each console program that starts brings a conhost.exe, which can stall a running game's frame by
+// 16 to 25 ms. A detached Git has no console. Git's cmd\git.exe is a wrapper that opens one for the real Git, so
+// start that directly: `git --exec-path` is <root>/libexec/git-core, beside <root>/bin/git.exe.
+export function findGit() {
+	gitProgram ??= new Promise((done) => {
+		if (process.platform !== "win32") return done("git");
+		execFile("git", ["--exec-path"], { encoding: "utf8", windowsHide: true }, (error, stdout) => {
+			const program = error ? "" : resolve(stdout.trim(), "../../bin/git.exe");
+			done(program && existsSync(program) ? program : "git");
+		});
 	});
+	return gitProgram;
+}
+
+export const runGit: GitRunner = async (args, cwd, signal) => {
+	if (signal?.aborted) throw abortError();
+	const program = await findGit();
+	return new Promise((done, reject) => {
+		const child = spawn(program, ["--no-optional-locks", ...args], {
+			cwd,
+			env: { ...process.env, GIT_OPTIONAL_LOCKS: "0" },
+			stdio: ["ignore", "pipe", "ignore"],
+			signal,
+			timeout: DEFAULT_TIMEOUT_MS,
+			windowsHide: true,
+			detached: process.platform === "win32",
+		});
+		const chunks: Buffer[] = [];
+		let size = 0;
+		child.stdout.on("data", (chunk: Buffer) => {
+			size += chunk.length;
+			if (size > MAX_GIT_OUTPUT_BYTES) child.kill();
+			else chunks.push(chunk);
+		});
+		child.on("error", reject);
+		child.on("close", (code) => {
+			if (code === 0 && size <= MAX_GIT_OUTPUT_BYTES) done(Buffer.concat(chunks).toString("utf8"));
+			else reject(new Error(`git ${args[0]} failed (${code})`));
+		});
+	});
+};
 
 function parseBranch(headers: Map<string, string>) {
 	const head = headers.get("branch.head");
