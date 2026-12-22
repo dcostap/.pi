@@ -728,7 +728,7 @@ class SelectionEditor extends CustomEditor {
 		this.tui.requestRender();
 	}
 
-	private visiblePromptSuggestion(): string | null {
+	visiblePromptSuggestion(): string | null {
 		return this.promptSuggestion !== null && this.getText() === "" ? this.promptSuggestion : null;
 	}
 
@@ -1915,6 +1915,11 @@ export default function (pi: ExtensionAPI) {
 		lastRequest = lastAnswer = lastPayload = null;
 		activeEditor?.setPromptSuggestion(null);
 	};
+
+	// Anvil's phone app shows the same suggestion above its own composer.
+	pi.events.on("prompt-suggestion:read", (request: { text?: string }) => {
+		request.text = activeEditor?.visiblePromptSuggestion() ?? undefined;
+	});
 
 	pi.registerCommand("suggestion-cache", {
 		description: "Show prompt suggestion cache misses for this session",
