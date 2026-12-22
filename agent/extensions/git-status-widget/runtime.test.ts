@@ -26,6 +26,7 @@ function snapshot(overrides: Partial<GitSnapshot> = {}): GitSnapshot {
 		removed: 0,
 		lineStatsComplete: true,
 		worktree: undefined,
+		divergence: undefined,
 		durationMs: 100,
 		...overrides,
 	};
@@ -112,6 +113,16 @@ describe("widget formatting", () => {
 		expect(linked).toContain("worktree anvil-wt-dialogs");
 		expect(linked.indexOf("worktree anvil-wt-dialogs")).toBeLessThan(linked.indexOf("ui/dialogs"));
 		expect(formatSnapshot(snapshot())).not.toContain("worktree");
+	});
+
+	test.each([
+		[0, 0, "up to date with master"],
+		[10, 0, "10 ahead of master"],
+		[0, 3, "3 behind master"],
+		[10, 3, "3 behind, 10 ahead of master"],
+	])("shows %i ahead and %i behind as '%s'", (ahead, behind, expected) => {
+		const text = formatSnapshot(snapshot({ worktree: "task", divergence: { main: "master", ahead, behind } }));
+		expect(Bun.stripANSI(text)).toContain(` · ${expected} · `);
 	});
 });
 

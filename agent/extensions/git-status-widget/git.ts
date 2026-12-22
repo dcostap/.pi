@@ -21,12 +21,20 @@ export type ParsedGitStatus = {
 	conflictedCount: number;
 };
 
+export type MainDivergence = {
+	main: string;
+	ahead: number;
+	behind: number;
+};
+
 export type GitSnapshot = ParsedGitStatus & {
 	added: number;
 	removed: number;
 	lineStatsComplete: boolean;
 	// The folder name of a linked worktree. Undefined in the main checkout.
 	worktree: string | undefined;
+	// How far a linked worktree is from the local main branch. Undefined when there is nothing to compare.
+	divergence: MainDivergence | undefined;
 	durationMs: number;
 };
 
@@ -184,6 +192,24 @@ async function getTrackedLineStats(
 	};
 }
 
+// Compares HEAD with the local main branch, because worktrees branch from it and merge into it.
+// The remote branch can be far behind when local commits are not pushed.
+async function getMainDivergence(
+	cwd: string,
+	execute: GitRunner,
+	signal: AbortSignal | undefined,
+): Promise<MainDivergence | undefined> {
+	const output = await execute(
+		["for-each-ref", "--format=%(refname:lstrip=2) %(ahead-behind:HEAD)", "refs/heads/main", "refs/heads/master"],
+		cwd,
+		signal,
+	).catch(() => "");
+	// Git counts from the main branch: its commits ahead of HEAD are the ones that HEAD is behind.
+	const match = /^(main|master) (\d+) (\d+)$/m.exec(output);
+	if (!match) return undefined;
+	return { main: match[1]!, behind: Number(match[2]), ahead: Number(match[3]) };
+}
+
 export async function collectGitSnapshot(cwd: string, options: CollectOptions = {}): Promise<GitSnapshot> {
 	const startedAt = performance.now();
 	const execute = options.runGit ?? runGit;
@@ -196,6 +222,8 @@ export async function collectGitSnapshot(cwd: string, options: CollectOptions = 
 		getLinkedWorktree(cwd, execute, options.signal),
 	]);
 	const status = parseStatusPorcelainV2(statusOutput);
+
+	const divergence = worktree ? await getMainDivergence(cwd, execute, options.signal) : undefined;
 
 	let added = 0;
 	let removed = 0;
@@ -211,6 +239,7 @@ export async function collectGitSnapshot(cwd: string, options: CollectOptions = 
 		removed,
 		lineStatsComplete: status.untrackedCount === 0,
 		worktree,
+		divergence: divergence?.main === status.branch ? undefined : divergence,
 		durationMs: performance.now() - startedAt,
 	};
 }
