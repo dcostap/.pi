@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { getLinkedWorktree } from "../_shared/git-worktree.ts";
+import { getLinkedWorktree, MAIN_BRANCH_REFS } from "../_shared/git-worktree.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
 const MAX_GIT_OUTPUT_BYTES = 8 * 1024 * 1024;
@@ -200,7 +200,7 @@ async function getMainDivergence(
 	signal: AbortSignal | undefined,
 ): Promise<MainDivergence | undefined> {
 	const output = await execute(
-		["for-each-ref", "--format=%(refname:lstrip=2) %(ahead-behind:HEAD)", "refs/heads/main", "refs/heads/master"],
+		["for-each-ref", "--format=%(refname:lstrip=2) %(ahead-behind:HEAD)", ...MAIN_BRANCH_REFS],
 		cwd,
 		signal,
 	).catch(() => "");

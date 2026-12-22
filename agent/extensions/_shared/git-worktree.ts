@@ -1,5 +1,8 @@
 import { basename } from "node:path";
 
+// The local branches that can be the main branch. If both exist, "main" wins.
+export const MAIN_BRANCH_REFS = ["refs/heads/main", "refs/heads/master"];
+
 type GitRunner = (args: readonly string[], cwd: string, signal?: AbortSignal) => Promise<string>;
 
 function normalizePath(path: string) {

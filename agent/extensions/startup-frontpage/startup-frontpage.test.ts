@@ -12,21 +12,31 @@ describe("parseGitOverview", () => {
 			"beta-pilot\n",
 			`451aa07${S}100${S}APPi packaging migration\n1b2c3d4${S}50${S}Earlier work\n`,
 			[
-				`beta-pilot${S}100${S}${S}D:/Projects/GLP4-beta-pilot`,
-				`master${S}90${S}[ahead 75]${S}D:/Projects/GLP4`,
-				`old-idea${S}10${S}[gone]${S}`,
+				`beta-pilot${S}100${S}${S}D:/Projects/GLP4-beta-pilot${S}2 5`,
+				`master${S}90${S}[ahead 75]${S}D:/Projects/GLP4${S}0 0`,
+				`ui-polish${S}80${S}${S}D:/Projects/GLP4-ui-polish${S}0 324`,
+				`old-idea${S}10${S}[gone]${S}${S}1 900`,
 			].join("\n") + "\n",
+			"master",
 		);
 
 		expect(overview.branch).toBe("beta-pilot");
 		expect(overview.track).toBe("");
+		expect(overview.divergence).toEqual({ ahead: 2, behind: 5 });
 		expect(overview.commits).toEqual([
 			{ hash: "451aa07", time: 100_000, subject: "APPi packaging migration" },
 			{ hash: "1b2c3d4", time: 50_000, subject: "Earlier work" },
 		]);
 		expect(overview.others).toEqual([
-			{ name: "master", time: 90_000, track: "↑75", worktree: "GLP4" },
-			{ name: "old-idea", time: 10_000, track: "gone", worktree: undefined },
+			{ name: "master", time: 90_000, track: "↑75", worktree: "GLP4", divergence: undefined },
+			{
+				name: "ui-polish",
+				time: 80_000,
+				track: "",
+				worktree: "GLP4-ui-polish",
+				divergence: { ahead: 0, behind: 324 },
+			},
+			{ name: "old-idea", time: 10_000, track: "gone", worktree: undefined, divergence: undefined },
 		]);
 	});
 
@@ -73,6 +83,42 @@ describe("overviewRows", () => {
 			"└─ … 2 more branches",
 		]);
 		expect(rows[1]!.age).toBe("2h");
+	});
+
+	test("shows every worktree with its distance from main", () => {
+		const worktree = (name: string, ahead: number, behind: number) => ({
+			...branch(name, 1),
+			worktree: `wt-${name}`,
+			divergence: { ahead, behind },
+		});
+		const rows = overviewRows(
+			{
+				branch: "task",
+				track: "",
+				divergence: { ahead: 1, behind: 6 },
+				commits: [],
+				others: [
+					worktree("a", 0, 0),
+					worktree("b", 3, 0),
+					worktree("c", 0, 4),
+					branch("d", 1),
+					branch("e", 1),
+					worktree("f", 2, 9),
+				],
+			},
+			theme,
+			0,
+		);
+
+		expect(rows.map((row) => row.content)).toEqual([
+			"├─ task  6 behind, 1 ahead",
+			"├─ a  up to date  wt-a",
+			"├─ b  3 ahead  wt-b",
+			"├─ c  4 behind  wt-c",
+			"├─ d",
+			"├─ f  9 behind, 2 ahead  wt-f",
+			"└─ … 1 more branch",
+		]);
 	});
 
 	test("closes the tree on the current branch when it is the only one", () => {
