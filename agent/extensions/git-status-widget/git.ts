@@ -1,8 +1,6 @@
 import { execFile, spawn } from "node:child_process";
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
-import { getLinkedWorktree } from "../_shared/git-worktree.ts";
-import { execFile } from "node:child_process";
 import { getLinkedWorktree, MAIN_BRANCH_REFS } from "../_shared/git-worktree.ts";
 
 const DEFAULT_TIMEOUT_MS = 30_000;
