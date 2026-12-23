@@ -5,14 +5,19 @@ type ScrollView = { scrollTop: number; scrollTo?(top: number, options: { disable
 type RenderedComponent = {
 	constructor: { name: string };
 	text?: string;
-	childLines?: { children: RenderedComponent[]; parts: string[][] };
-	mouseLayout?: { children: { component: RenderedComponent; height: number }[] };
+	childLines?: ChildLines;
+};
+type ChildLines = {
+	children: RenderedComponent[];
+	entries: ({ kind: "lines"; lines: string[] } | { kind: "nested"; childLines: { height: number } })[];
 };
 
 function renderedChildren(component: RenderedComponent) {
 	const layout = component.childLines;
-	return layout ? layout.children.map((component, i) => ({ component, height: layout.parts[i]!.length }))
-		: component.mouseLayout?.children ?? []; // Pi 1.0
+	return layout?.children.map((component, i) => {
+		const entry = layout.entries[i]!;
+		return { component, height: entry.kind === "nested" ? entry.childLines.height : entry.lines.length };
+	}) ?? [];
 }
 type LayoutBox = {
 	scrollView?: ScrollView; scrollContentLines?: readonly string[]; children: LayoutBox[];

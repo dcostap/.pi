@@ -13,7 +13,8 @@ import { commandLines, programSpans } from "./shell.ts";
 // Pi's standard rendering of those calls. Container.handleMouse uses the layout that render records.
 
 type Box = Pick<Container, "children" | "render" | "handleMouse"> & { childLines?: Layout };
-type Layout = { width: number; children: Component[]; parts: string[][]; lines: string[] };
+type Layout = { joinLines(): string[] };
+type LayoutClass = new (width: number, children: Component[], entries: { kind: "lines"; lines: string[] }[]) => Layout;
 type Call = {
 	toolName: string;
 	args: unknown;
@@ -42,6 +43,10 @@ type Tui = {
 };
 
 const baseRender = Container.prototype.render;
+// Pi does not export the class of a container's layout. Take it from a rendered container.
+const sample = new Container();
+sample.render(1);
+const ChildLines = (sample as unknown as { childLines: Layout }).childLines.constructor as LayoutClass;
 // SGR and X10 mouse reports, and focus loss.
 const MOUSE_INPUT = /^\x1b\[(?:<|M|O$)/;
 const WIDGET = "tool-rows";
@@ -556,8 +561,8 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 		return lines;
 	});
 	ticker(tui);
-	chat.childLines = { width, children, parts: rendered, lines: rendered.flat() };
-	return chat.childLines.lines;
+	chat.childLines = new ChildLines(width, children, rendered.map((lines) => ({ kind: "lines", lines })));
+	return chat.childLines.joinLines();
 }
 
 let spinner: { dispose(): void } | undefined;

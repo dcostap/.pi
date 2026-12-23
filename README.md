@@ -2,7 +2,7 @@
 
 Clone this repository to `~/.pi`. The clone has the Pi settings and extensions. It does not have installed tools, npm dependencies, the Whisper model, or your sign-ins.
 
-This setup was checked with Pi 1.10.0 on Windows x64. On other platforms, check the native tools below before use.
+This setup was checked with Pi 1.11.0 on Windows x64. On other platforms, check the native tools below before use.
 
 **Project trust:** This profile sets `defaultProjectTrust` to `"always"` in [agent/settings.json](agent/settings.json). Pi can load project extensions without prompting. Change it to `"ask"` before opening untrusted repositories.
 

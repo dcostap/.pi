@@ -42,6 +42,7 @@ import { mediaSpans } from "./_shared/media.ts";
 type Pos = { line: number; col: number };
 type Range = { start: Pos; end: Pos };
 type VisualLine = { logicalLine: number; startCol: number; length: number };
+type VisualLayout = { rows: VisualLine[] };
 type PasteStateSnapshot = { pastes: Map<number, string>; pasteCounter: number };
 type EditorStateSnapshot = { lines: string[]; cursorLine: number; cursorCol: number } & PasteStateSnapshot;
 type PromptBufferState = { text: string } & PasteStateSnapshot;
@@ -90,8 +91,8 @@ type EditorInternals = {
 	moveToLineStart(): void;
 	moveToLineEnd(): void;
 	pageScroll(direction: -1 | 1): void;
-	buildVisualLineMap(width: number): VisualLine[];
-	findCurrentVisualLine(visualLines: VisualLine[]): number;
+	getVisualLayout(width: number): VisualLayout;
+	findCurrentVisualLine(layout: VisualLayout): number;
 	insertCharacter(char: string, skipUndoCoalescing?: boolean): void;
 	insertTextAtCursorInternal(text: string): void;
 	cancelAutocomplete(): void;
@@ -1582,8 +1583,9 @@ class SelectionEditor extends CustomEditor {
 		const layoutWidth = Math.max(1, contentWidth - (paddingX ? 0 : 1));
 		this.i.lastWidth = layoutWidth;
 
-		const visualLines = this.i.buildVisualLineMap(layoutWidth);
-		const currentVisualLine = this.i.findCurrentVisualLine(visualLines);
+		const layout = this.i.getVisualLayout(layoutWidth);
+		const visualLines = layout.rows;
+		const currentVisualLine = this.i.findCurrentVisualLine(layout);
 		const terminalRows = this.tui.terminal.rows;
 		const maxVisibleLines = Math.max(5, Math.floor(terminalRows * 0.3));
 
@@ -1790,8 +1792,8 @@ class SelectionEditor extends CustomEditor {
 			if (matchesKey(data, "right")) return this.moveWithoutSelection("forward", () => this.i.moveCursor(0, 1));
 			if (matchesKey(data, "up")) {
 				if (this.hasSelection()) return this.moveWithoutSelection("backward", () => this.i.moveCursor(-1, 0));
-				const visualLines = this.i.buildVisualLineMap(this.i.lastWidth);
-				const currentVisualLine = this.i.findCurrentVisualLine(visualLines);
+				const layout = this.i.getVisualLayout(this.i.lastWidth);
+				const currentVisualLine = this.i.findCurrentVisualLine(layout);
 				if (this.getText().length === 0 || currentVisualLine === 0) {
 					if (this.tryNavigatePromptBuffer(-1)) return;
 					if (currentVisualLine === 0) return this.moveWithoutSelection("backward", () => this.i.moveToLineStart());
@@ -1800,9 +1802,9 @@ class SelectionEditor extends CustomEditor {
 			}
 			if (matchesKey(data, "down")) {
 				if (this.hasSelection()) return this.moveWithoutSelection("forward", () => this.i.moveCursor(1, 0));
-				const visualLines = this.i.buildVisualLineMap(this.i.lastWidth);
-				const currentVisualLine = this.i.findCurrentVisualLine(visualLines);
-				const isLastVisualLine = currentVisualLine === visualLines.length - 1;
+				const layout = this.i.getVisualLayout(this.i.lastWidth);
+				const currentVisualLine = this.i.findCurrentVisualLine(layout);
+				const isLastVisualLine = currentVisualLine === layout.rows.length - 1;
 				if (isLastVisualLine && this.promptBufferIndex > -1 && this.tryNavigatePromptBuffer(1)) return;
 				if (isLastVisualLine) return this.moveWithoutSelection("forward", () => this.i.moveToLineEnd());
 				return this.moveWithoutSelection("forward", () => this.i.moveCursor(1, 0));
