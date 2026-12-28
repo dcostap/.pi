@@ -98,7 +98,6 @@ async function acquireRepoLock(
 				const ownerInfo = await readFile(join(lockPath, "owner.json"), "utf8").catch(() => "another pi agent");
 				const message = `Waiting for GitHub cache lock for ${owner}/${repo} held by ${ownerInfo.trim()}`;
 				onProgress?.(`${message} (${formatElapsed(Date.now() - start)} elapsed)`);
-				console.error(message);
 			} else if (warned) {
 				onProgress?.(`Waiting for GitHub cache lock for ${owner}/${repo} (${formatElapsed(Date.now() - start)} elapsed)`);
 			}

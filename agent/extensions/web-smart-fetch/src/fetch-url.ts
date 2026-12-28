@@ -68,7 +68,20 @@ function extractHtmlContentFallback(html: string, extractorError?: string): Html
 	};
 }
 
-async function extractHtmlContent(html: string, url: string, signal?: AbortSignal): Promise<HtmlExtraction> {
+// Defuddle logs recoverable page problems, such as malformed JSON-LD, to the console.
+// Raw console output corrupts Pi's TUI. Mute only the synchronous call: holding the
+// mute across an await would let parallel fetches restore each other's muted console.
+function withoutConsole<T>(run: () => T): T {
+	const { log, warn, error } = console;
+	console.log = console.warn = console.error = () => {};
+	try {
+		return run();
+	} finally {
+		Object.assign(console, { log, warn, error });
+	}
+}
+
+export async function extractHtmlContent(html: string, url: string, signal?: AbortSignal): Promise<HtmlExtraction> {
 	try {
 		if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("HTML extraction aborted");
 		// Keep the heavier article extractor off Pi's extension startup path.
@@ -86,12 +99,13 @@ async function extractHtmlContent(html: string, url: string, signal?: AbortSigna
 			windowLike.getComputedStyle = () => new Proxy({}, { get: () => "" });
 		}
 
-		const extracted = await Defuddle(document as any, url, {
+		// With useAsync off, Defuddle parses the page before it returns its promise.
+		const extracted = await withoutConsole(() => Defuddle(document as any, url, {
 			markdown: true,
 			// Keep the local extractor deterministic and private. Defuddle's async
 			// fallback can otherwise contact third-party site-specific APIs.
 			useAsync: false,
-		});
+		}));
 		if (signal?.aborted) throw signal.reason instanceof Error ? signal.reason : new Error("HTML extraction aborted");
 		const content = String(extracted.content || extracted.contentMarkdown || "").trim();
 		if (!content) {
