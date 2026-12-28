@@ -12,8 +12,8 @@ import { commandLines, programSpans } from "./shell.ts";
 // does not join a row of calls that did not fail, so the row's icon is true for each call. A click on the row shows
 // Pi's standard rendering of those calls. Container.handleMouse uses the layout that render records.
 
-type Box = Pick<Container, "children" | "render" | "handleMouse"> & { childLines?: Layout };
-type Layout = { joinLines(): string[] };
+type Box = Pick<Container, "children" | "render" | "handleMouse" | "invalidate"> & { childLines?: Layout };
+type Layout = { width: number; children: readonly Component[]; entries: readonly { lines?: string[] }[]; joinLines(): string[] };
 type LayoutClass = new (width: number, children: Component[], entries: { kind: "lines"; lines: string[] }[]) => Layout;
 type Call = {
 	toolName: string;
@@ -61,6 +61,8 @@ let collapsed = new WeakMap<object, Set<number>>();
 let hovered: Row | undefined;
 let hoverSeen = false;
 let spinning = false;
+/** Counts theme changes. Lines that a row keeps have the theme's colors in them. */
+let themeVersion = 0;
 
 /** How each call shows in its row. Antigravity's own actions show as the pi tool that does the same job. */
 const views = new WeakMap<Component, { args: unknown; view: Call | undefined }>();
@@ -415,10 +417,30 @@ class Header implements Component {
 // The tool name starts after outputPad and the icon. Pi's box adds outputPad on its left side, so its text lines up.
 const BODY_INDENT = 2;
 
+/**
+ * Indents lines, and gives the same array again for the same source array. An image has its data in one of its lines:
+ * new strings on each frame make Pi compare megabytes to find that nothing changed.
+ */
+class Indented {
+	private source?: readonly string[];
+	private indent = 0;
+	private lines: string[] = [];
+
+	of(source: readonly string[], indent: number, skip = 0): string[] {
+		if (source !== this.source || indent !== this.indent) {
+			this.source = source;
+			this.indent = indent;
+			this.lines = source.slice(skip).map((line) => " ".repeat(indent) + line);
+		}
+		return this.lines;
+	}
+}
+
 /** Pi's standard rendering of the calls, under the row: no blank line first, its text lined up with the tool name. */
 class Body implements Component {
 	private box = new Container();
 	private skipped = 0;
+	private indented = new Indented();
 
 	constructor(private row: Row) {}
 
@@ -427,7 +449,7 @@ class Body implements Component {
 		this.box.children = this.row.calls;
 		const lines = this.box.render(Math.max(1, width - indent)) as string[];
 		this.skipped = lines[0]?.trim() === "" ? 1 : 0;
-		return lines.slice(this.skipped).map((line) => " ".repeat(indent) + line);
+		return this.indented.of(lines, indent, this.skipped);
 	}
 
 	handleMouse(event: TuiMouseEvent) {
@@ -444,6 +466,9 @@ class Body implements Component {
 
 /** The images of a closed row's results, where the open body would show them. */
 class Images implements Component {
+	private box = new Container();
+	private indented = new Indented();
+
 	constructor(private row: Row) {}
 
 	get components(): Component[] {
@@ -452,7 +477,8 @@ class Images implements Component {
 
 	render(width: number): string[] {
 		const indent = (call(this.row.calls[0]!).outputPad ?? 1) + 2;
-		return this.components.flatMap((image) => image.render(Math.max(1, width - indent)).map((line) => " ".repeat(indent) + line));
+		this.box.children = this.components;
+		return this.indented.of(this.box.render(Math.max(1, width - indent)), indent);
 	}
 
 	invalidate() {}
@@ -465,6 +491,8 @@ class Row extends Container {
 	private header: Header;
 	private body: Body;
 	readonly images = new Images(this);
+	private keptFor: unknown[] = [];
+	private keptLines: string[] = [];
 
 	constructor(tui: Tui, theme: Theme) {
 		super();
@@ -477,9 +505,28 @@ class Row extends Container {
 		return !this.open && this.images.components.length === 0;
 	}
 
+	/** Everything that the lines of a closed row with only finished calls depend on. Other rows give undefined. */
+	private finishedKey(width: number): unknown[] | undefined {
+		if (!this.compact) return undefined;
+		const key: unknown[] = [width, this.blank, hovered === this, themeVersion, call(this.calls[0]!).outputPad];
+		for (const component of this.calls) {
+			const { args, result, isPartial } = component as unknown as Call;
+			if (!result || isPartial) return undefined;
+			key.push(component, args, result);
+		}
+		return key;
+	}
+
+	// A long session has thousands of finished rows, and each key press draws a frame. Pi replaces the arguments and the
+	// result of a call when they change, so comparing them by identity is enough.
 	render(width: number): string[] {
+		const key = this.finishedKey(width);
+		if (key && key.length === this.keptFor.length && key.every((value, index) => value === this.keptFor[index])) return this.keptLines;
 		this.children = this.open ? [this.header, this.body] : [this.header, this.images];
-		return super.render(width) as string[];
+		const lines = super.render(width) as string[];
+		this.keptFor = key ?? [];
+		this.keptLines = lines;
+		return lines;
 	}
 }
 
@@ -561,8 +608,13 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 		return lines;
 	});
 	ticker(tui);
-	chat.childLines = new ChildLines(width, children, rendered.map((lines) => ({ kind: "lines", lines })));
-	return chat.childLines.joinLines();
+	// Keep the layout of an unchanged transcript, as Pi's containers do. A new array makes Pi compare every line again.
+	const previous = chat.childLines;
+	if (previous?.width !== width || previous.children.length !== children.length
+		|| children.some((child, index) => child !== previous.children[index] || rendered[index] !== previous.entries[index]!.lines)) {
+		chat.childLines = new ChildLines(width, children, rendered.map((lines) => ({ kind: "lines", lines })));
+	}
+	return chat.childLines!.joinLines();
 }
 
 let spinner: { dispose(): void } | undefined;
@@ -595,6 +647,10 @@ export default function toolRows(pi: ExtensionAPI) {
 			const baseInput = host.handleViewportInput;
 			if (chat && typeof baseInput === "function") {
 				chat.render = (width) => renderChat(host, theme, chat, width);
+				chat.invalidate = function () {
+					themeVersion++;
+					Container.prototype.invalidate.call(this);
+				};
 				// Pi sends no leave event, and the chat gets no events outside its lines. The viewport gets every mouse
 				// event, also over the editor, the scrollbar and overlays. Clear hover when no row takes the event.
 				host.handleViewportInput = function (data) {
@@ -609,6 +665,7 @@ export default function toolRows(pi: ExtensionAPI) {
 				restore = () => {
 					setHover(host);
 					delete (chat as { render?: unknown }).render;
+					delete (chat as { invalidate?: unknown }).invalidate;
 					delete host.handleViewportInput;
 					spinning = false;
 					ticker(host);

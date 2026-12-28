@@ -22,21 +22,22 @@ function setup(mode = "fullscreen") {
 	const tui = Object.assign(Object.create({ handleViewportInput(this: { dispatch?(): void }) { this.dispatch?.(); } }), {
 		children: [document], mode, renders: 0, requestRender() { this.renders++; },
 	});
+	const theme = {
+		fg: (_color: string, text: string) => text,
+		bold: (text: string) => text,
+		underline: (text: string) => `\x1b[4m${text}\x1b[24m`,
+	};
 	const handlers: Record<string, Function> = {};
 	install({ on: (name: string, fn: Function) => { handlers[name] = fn; } } as never);
 	handlers.session_start!({}, {
 		mode: "tui",
 		ui: {
-			setWidget: (_key: string, factory?: Function) => factory?.(tui, {
-				fg: (_color: string, text: string) => text,
-				bold: (text: string) => text,
-				underline: (text: string) => `\x1b[4m${text}\x1b[24m`,
-			}),
+			setWidget: (_key: string, factory?: Function) => factory?.(tui, theme),
 			notify: () => {},
 		},
 	});
 	cleanups.push(() => handlers.session_shutdown!());
-	return { chat, tui, handlers };
+	return { chat, tui, theme, handlers };
 }
 
 function user(chat: Container, text: string) {
@@ -366,6 +367,25 @@ test("rows show a spinner while a call runs and a cross after an error", () => {
 	expect(lines(chat)[2]).toBe(" ✓ bash sleep 9");
 });
 
+test("an unchanged transcript keeps its lines, and finished rows follow new calls, results, widths and themes", () => {
+	const { chat, tui, theme } = setup();
+	tool(chat, tui, "read", { path: "a.ts" }, ok);
+	const edit = tool(chat, tui, "edit", { path: "b.ts" }, { isError: false, details: { patch: "@@ -1 +1 @@\n+new\n" } });
+	const before = chat.render(60);
+	expect(chat.render(60)).toBe(before);
+	expect(lines(chat)).toEqual(["", " ✓ read a.ts", " ✓ edit b.ts +1"]);
+
+	edit.updateResult({ content: [], isError: false, details: { patch: "@@ -1 +1 @@\n+new\n+more\n" } } as never);
+	expect(lines(chat)[2]).toBe(" ✓ edit b.ts +2");
+	tool(chat, tui, "edit", { path: "c.ts" }, { isError: false, details: { patch: "@@ -1 +1 @@\n-old\n" } });
+	expect(lines(chat)[2]).toBe(" ✓ edit b.ts +2, c.ts -1");
+	expect(stripTerminalSequences(chat.render(12)[2]!).length).toBeLessThanOrEqual(12);
+
+	theme.bold = (text) => `<${text}>`;
+	chat.invalidate();
+	expect(lines(chat)[1]).toBe(" ✓ <read> a.ts");
+});
+
 test("thinking shows while it streams and collapses once it ends", () => {
 	const { chat } = setup();
 	const message = assistant(chat, [{ type: "thinking", thinking: "Deep thought" }], true);
@@ -436,6 +456,7 @@ test("hover underlines a row until the mouse moves elsewhere, and shutdown remov
 	handlers.session_shutdown!();
 	expect(Object.hasOwn(tui, "handleViewportInput")).toBe(false);
 	expect(Object.hasOwn(chat, "render")).toBe(false);
+	expect(Object.hasOwn(chat, "invalidate")).toBe(false);
 });
 
 test("summaries keep control characters out of the terminal", () => {
