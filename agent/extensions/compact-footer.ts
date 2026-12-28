@@ -38,14 +38,16 @@ function addUsage(totals: Totals, usage: Usage | undefined): void {
 	totals.cost += usage.cost.total;
 }
 
-// Same entry scan as the built-in footer, cached because the footer renders on every frame.
+// Same session scans as the built-in footer, cached because the footer renders on every frame. getContextUsage() is the
+// slow one: it rebuilds the session's context on each call.
 function createStats(ctx: ExtensionContext) {
-	let key = "";
-	let value = { totals: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 } as Totals, cacheHit: undefined as number | undefined };
+	let key: string | undefined;
+	let model: ExtensionContext["model"];
+	let value: { totals: Totals; cacheHit: number | undefined; usage: ReturnType<ExtensionContext["getContextUsage"]> };
 	return () => {
 		const entries = ctx.sessionManager.getEntries() as any[];
 		const nextKey = `${ctx.sessionManager.getLeafId()}:${entries.length}`;
-		if (nextKey === key) return value;
+		if (nextKey === key && ctx.model === model) return value;
 		const totals: Totals = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0 };
 		let cacheHit: number | undefined;
 		for (const entry of entries) {
@@ -59,7 +61,8 @@ function createStats(ctx: ExtensionContext) {
 			else if (entry.type === "branch_summary" || entry.type === "compaction") addUsage(totals, entry.usage);
 		}
 		key = nextKey;
-		value = { totals, cacheHit };
+		model = ctx.model;
+		value = { totals, cacheHit, usage: ctx.getContextUsage() };
 		return value;
 	};
 }
@@ -86,8 +89,7 @@ export default function (pi: ExtensionAPI) {
 				invalidate() {},
 				render(width: number): string[] {
 					const model = ctx.model;
-					const { totals, cacheHit } = getStats();
-					const usage = ctx.getContextUsage();
+					const { totals, cacheHit, usage } = getStats();
 					const percent = usage?.percent ?? 0;
 					const known = usage?.percent !== null && usage?.percent !== undefined;
 					const window = formatTokens(usage?.contextWindow ?? model?.contextWindow ?? 0);
