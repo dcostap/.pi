@@ -54,9 +54,16 @@ describe("loadGitOverview", () => {
 
 	test("lists only the work that main does not have", async () => {
 		git(root, ["init", "-b", "main", repo]);
+		writeFileSync(join(repo, "base.txt"), "first\nsecond\n");
+		git(repo, ["add", "base.txt"]);
 		commit(repo, "Base", 90);
 
 		commit(worktree("ahead"), "Ready to land", 1);
+		const ahead = join(root, "ahead");
+		writeFileSync(join(ahead, "base.txt"), "first\nstaged\n");
+		git(ahead, ["add", "base.txt"]);
+		writeFileSync(join(ahead, "base.txt"), "first\nfinal\nmore\n");
+		writeFileSync(join(ahead, "untracked.txt"), "untracked\n");
 		commit(worktree("old-worktree"), "Forgotten", 60);
 		writeFileSync(join(worktree("dirty"), "new.txt"), "x");
 		worktree("clean");
@@ -68,6 +75,9 @@ describe("loadGitOverview", () => {
 		git(repo, ["worktree", "add", "--detach", detached, "main"]);
 		commit(detached, "On no branch", 1);
 		git(repo, ["worktree", "add", "--detach", join(root, "detached-clean"), "main"]);
+		const loose = join(root, "loose");
+		git(repo, ["worktree", "add", "--detach", loose, "main"]);
+		writeFileSync(join(loose, "base.txt"), "first\n");
 
 		git(repo, ["checkout", "-b", "recent-branch"]);
 		commit(repo, "No worktree", 3);
@@ -76,21 +86,27 @@ describe("loadGitOverview", () => {
 		git(repo, ["checkout", "main"]);
 		// Changes in the main checkout are not a branch to merge.
 		writeFileSync(join(repo, "scratch.txt"), "x");
+		writeFileSync(join(repo, "base.txt"), "first\nsecond\nthird\n");
 
 		const overview = await loadGitOverview(join(root, "dirty"), now);
 
 		expect(overview).toMatchObject({ main: "main", track: "", detachedCount: 1, olderCount: 1 });
 		expect(overview!.pending.map(({ name, ahead, uncommitted, subject }) => [name, ahead, uncommitted, subject])).toEqual([
-			["ahead", 1, 0, "Ready to land"],
+			["ahead", 1, 2, "Ready to land"],
 			["recent-branch", 1, 0, "No worktree"],
 			["old-worktree", 1, 0, "Forgotten"],
 			["dirty", 0, 1, "Base"],
 		]);
+		const rows = overviewRows(overview!, theme, now).map(({ content }) => content.trimEnd());
+		expect(rows[0]).toBe("main  1 file  +1  1 new");
+		expect(rows.find(row => row.includes("Ready to land"))).toMatch(/1 commit.*\+2 −1  1 new/);
+		expect(rows.some(row => /dirty +1 new$/.test(row))).toBe(true);
+		expect(rows.some(row => /detached.*loose +1 file +−1$/.test(row))).toBe(true);
 	}, 60_000);
 });
 
 describe("overviewRows", () => {
-	const empty: GitOverview = { main: "master", track: "", pending: [], detachedCount: 0, olderCount: 0 };
+	const empty: GitOverview = { main: "master", track: "", pending: [], detached: [], detachedCount: 0, olderCount: 0 };
 	const contents = (overview: GitOverview) => overviewRows(overview, theme, 0).map((row) => row.content.trimEnd());
 
 	test("shows only main when everything has landed", () => {

@@ -8,20 +8,30 @@
 
 import { VERSION, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { basename } from "node:path";
 
 import { MAIN_BRANCH_REFS } from "./_shared/git-worktree.ts";
-import { runGit } from "./git-status-widget/git.ts";
+import { parseNumstat, parseStatusPorcelainV2, runGit } from "./git-status-widget/git.ts";
 
 /** Unmerged branches without a worktree are only counted when their last commit is older than this. */
 const RECENT_BRANCH_MS = 30 * 86_400_000;
 const TRAILING_LABEL_GAP = 4;
 
-export interface PendingBranch {
+interface Changes {
+	/** Changed files in this checkout. Undefined when Git could not read them. */
+	uncommitted: number | undefined;
+	untracked?: number;
+	added?: number;
+	removed?: number;
+}
+
+interface PendingWork extends Changes {
 	name: string;
 	/** Commits that the main branch does not have. */
 	ahead: number;
-	/** Changed files in the branch's worktree. Undefined when Git could not read them. */
-	uncommitted: number | undefined;
+}
+
+export interface PendingBranch extends PendingWork {
 	/** Last commit. */
 	subject: string;
 	time: number;
@@ -31,9 +41,11 @@ export interface GitOverview {
 	main: string;
 	/** Main's upstream state such as "↑2 ↓1"; empty when in sync or untracked. */
 	track: string;
+	mainChanges?: Changes;
 	/** Most recently committed first. */
 	pending: PendingBranch[];
-	/** Worktrees without a branch that have commits or changes main does not have. */
+	detached: PendingWork[];
+	/** Clean detached worktrees with commits missing from main. */
 	detachedCount: number;
 	/** Unmerged branches that are too old to list. */
 	olderCount: number;
@@ -71,12 +83,21 @@ export function parseWorktrees(output: string): Worktree[] {
 	});
 }
 
-async function countUncommitted(worktree: string): Promise<number | undefined> {
+async function changes(worktree: string): Promise<Changes> {
+	let status;
 	try {
-		const status = await runGit(["status", "--porcelain", "--untracked-files=normal"], worktree);
-		return status.split("\n").filter(Boolean).length;
+		status = parseStatusPorcelainV2(await runGit(["status", "--porcelain=v2", "-z", "--untracked-files=all"], worktree));
 	} catch {
-		return undefined;
+		return { uncommitted: undefined };
+	}
+	const result = { uncommitted: status.changeCount, untracked: status.untrackedCount };
+	if (!status.hasTrackedChanges) return result;
+	// Compare once to HEAD. Adding two diffs would count a staged line edited again before commit twice.
+	try {
+		const diff = await runGit(["diff", "--no-ext-diff", "--no-textconv", "--numstat", "HEAD", "--"], worktree);
+		return { ...result, ...parseNumstat(diff) };
+	} catch {
+		return result;
 	}
 }
 
@@ -99,21 +120,23 @@ export async function loadGitOverview(cwd: string, nowMs: number): Promise<GitOv
 			].join(SEP)}`,
 			"refs/heads",
 		], cwd),
-		runGit(["worktree", "list", "--porcelain"], cwd),
+		runGit(["-c", "core.quotepath=false", "worktree", "list", "--porcelain"], cwd),
 	]);
 
-	const uncommittedByBranch = new Map<string, number | undefined>();
+	const byBranch = new Map<string, Changes>();
+	const detached: PendingWork[] = [];
 	let detachedCount = 0;
 	await Promise.all(parseWorktrees(worktreeList).map(async ({ path, head, branch }) => {
-		if (branch === main) return;
-		const uncommitted = await countUncommitted(path);
+		const state = await changes(path);
 		if (branch) {
-			uncommittedByBranch.set(branch, uncommitted);
+			byBranch.set(branch, state);
 			return;
 		}
-		const ahead = await runGit(["rev-list", "--count", `refs/heads/${main}..${head}`], cwd);
-		if (uncommitted !== 0 || Number(ahead) > 0) detachedCount++;
+		const ahead = Number(await runGit(["rev-list", "--count", `refs/heads/${main}..${head}`], cwd));
+		if (state.uncommitted !== 0) detached.push({ name: basename(path), ahead, ...state });
+		else if (ahead > 0) detachedCount++;
 	}));
+	detached.sort((a, b) => a.name.localeCompare(b.name));
 
 	let track = "";
 	let olderCount = 0;
@@ -126,17 +149,16 @@ export async function loadGitOverview(cwd: string, nowMs: number): Promise<GitOv
 			continue;
 		}
 		const ahead = Number.parseInt(aheadBehind, 10);
-		const hasWorktree = uncommittedByBranch.has(name);
-		const uncommitted = hasWorktree ? uncommittedByBranch.get(name) : 0;
-		if (ahead === 0 && uncommitted === 0) continue;
+		const state = byBranch.get(name);
+		if (ahead === 0 && (!state || state.uncommitted === 0)) continue;
 		const time = Number(seconds) * 1000;
-		if (hasWorktree || nowMs - time < RECENT_BRANCH_MS) {
-			pending.push({ name, ahead, uncommitted, subject: subject.join(SEP), time });
+		if (state || nowMs - time < RECENT_BRANCH_MS) {
+			pending.push({ name, ahead, ...(state ?? { uncommitted: 0 }), subject: subject.join(SEP), time });
 		} else {
 			olderCount++;
 		}
 	}
-	return { main, track, pending, detachedCount, olderCount };
+	return { main, track, mainChanges: byBranch.get(main), pending, detached, detachedCount, olderCount };
 }
 
 export function formatAge(timestamp: number, nowMs: number): string {
@@ -157,21 +179,27 @@ function plural(count: number, singular: string, pluralForm: string): string {
 	return `${count} ${count === 1 ? singular : pluralForm}`;
 }
 
-function pendingState({ ahead, uncommitted }: PendingBranch, theme: Theme): string {
+function pendingState({ ahead = 0, uncommitted, added, removed, untracked = 0 }: Changes & { ahead?: number }, theme: Theme): string {
 	const parts: string[] = [];
 	if (ahead > 0) parts.push(theme.fg("toolDiffAdded", plural(ahead, "commit", "commits")));
 	if (uncommitted === undefined) parts.push(theme.fg("error", "status failed"));
-	else if (uncommitted > 0) parts.push(theme.fg("warning", `${uncommitted} uncommitted`));
+	else if (uncommitted > 0) {
+		const lines = [added && theme.fg("toolDiffAdded", `+${added}`), removed && theme.fg("toolDiffRemoved", `−${removed}`)]
+			.filter(Boolean).join(" ");
+		const tracked = uncommitted - untracked;
+		const files = tracked && theme.fg("warning", lines ? plural(tracked, "file", "files") : `${tracked} uncommitted`);
+		parts.push([files, lines, untracked && theme.fg("warning", `${untracked} new`)].filter(Boolean).join("  "));
+	}
 	return parts.join(theme.fg("dim", ", "));
 }
 
 /** Rows below the cwd: the main branch, then the work that is not in it. */
 export function overviewRows(overview: GitOverview, theme: Theme, nowMs: number): Row[] {
-	const { main, track, pending, detachedCount, olderCount } = overview;
-	const rows: Row[] = [
-		{ content: `${theme.bold(theme.fg("accent", main))}${track ? `  ${theme.fg("warning", track)}` : ""}` },
-	];
-	if (pending.length === 0 && detachedCount === 0 && olderCount === 0) return rows;
+	const { main, track, mainChanges, pending, detached, detachedCount, olderCount } = overview;
+	const header = [theme.bold(theme.fg("accent", main)), track && theme.fg("warning", track),
+		mainChanges && pendingState(mainChanges, theme)];
+	const rows: Row[] = [{ content: header.filter(Boolean).join("  ") }];
+	if (pending.length === 0 && detached.length === 0 && detachedCount === 0 && olderCount === 0) return rows;
 
 	rows.push({ content: "" }, { content: theme.bold("Not merged") });
 
@@ -190,6 +218,9 @@ export function overviewRows(overview: GitOverview, theme: Theme, nowMs: number)
 		});
 	});
 
+	for (const worktree of detached) {
+		rows.push({ content: `  ${theme.fg("dim", "detached")} ${worktree.name}  ${pendingState(worktree, theme)}` });
+	}
 	if (detachedCount > 0) {
 		rows.push({ content: theme.fg("dim", `  … ${plural(detachedCount, "detached worktree", "detached worktrees")}`) });
 	}
