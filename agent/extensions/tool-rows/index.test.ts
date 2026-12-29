@@ -13,7 +13,7 @@ afterEach(() => {
 	for (const cleanup of cleanups.splice(0).reverse()) cleanup();
 });
 
-function setup(mode = "fullscreen") {
+function setup(mode = "fullscreen", branch: object[] = []) {
 	const chat = new Container();
 	const document = new Container();
 	document.addChild(new Container());
@@ -31,6 +31,7 @@ function setup(mode = "fullscreen") {
 	install({ on: (name: string, fn: Function) => { handlers[name] = fn; } } as never);
 	handlers.session_start!({}, {
 		mode: "tui",
+		sessionManager: { getBranch: () => branch },
 		ui: {
 			setWidget: (_key: string, factory?: Function) => factory?.(tui, theme),
 			notify: () => {},
@@ -104,6 +105,75 @@ test("a failed call does not join a row of calls that did not fail", () => {
 	expect(lines(chat)).toEqual(["", " ✓ read a.ts", " ✗ read b.ts, c.ts", " · read d.ts, e.ts"]);
 	pending.updateResult({ content: [], isError: true } as never);
 	expect(lines(chat).slice(3)).toEqual([" ✓ read d.ts", " ✗ read e.ts"]);
+});
+
+test("Anvil sends show the recipient and message, one expandable row per send", () => {
+	const { chat, tui } = setup();
+	const name = "mcp__anvil__agent_send";
+	const terminal = "850ed034b2580f242559a1aad3d0b877";
+	const args = { project: "D:/repo", terminal, request_id: "release-1" };
+	const first = tool(chat, tui, name, args);
+	expect(lines(chat)[1]).toBe(" · send bubbly-eagle");
+	first.updateArgs({ ...args, text: "Check\nthe release\tbuild." });
+	first.updateResult({ content: [{ type: "text", text: "first receipt" }], ...ok });
+	tool(chat, tui, name, { agent: "reviewer", text: "Ready?" }, ok);
+	tool(chat, tui, name, { terminal, text: "Try again" }, { isError: true });
+	expect(lines(chat)).toEqual([
+		"",
+		" ✓ send bubbly-eagle: Check the release build.",
+		" ✓ send reviewer: Ready?",
+		" ✗ send bubbly-eagle: Try again",
+	]);
+	click(chat, 1);
+	const open = lines(chat).join("\n");
+	expect(open).toContain("first receipt");
+	expect(open).not.toContain(`output of ${name}`);
+});
+
+test("Anvil replies match the request's sender in saved and live messages, not the most recent sender", () => {
+	const saved = { type: "custom_message", customType: "anvil-task", details: { requestId: "one", sender: { name: "ready-fox" } } };
+	const { chat, tui, handlers } = setup("fullscreen", [saved]);
+	handlers.message_start!({ message: { role: "custom", customType: "anvil-steering",
+		details: { requestId: "two", sender: { name: "bubbly-eagle" } } } }, { mode: "tui" });
+	tool(chat, tui, "anvil_reply", { request: "one", text: "Build passed." }, ok);
+	tool(chat, tui, "anvil_reply", { request: "two", text: "Still testing." }, ok);
+	tool(chat, tui, "anvil_reply", { request: "unknown", text: "Done." }, ok);
+	expect(lines(chat)).toEqual(["", " ✓ reply ready-fox: Build passed.", " ✓ reply bubbly-eagle: Still testing.", " ✓ reply Done."]);
+	handlers.session_tree!({}, { mode: "tui", sessionManager: { getBranch: () => [saved] } });
+	expect(lines(chat)[2]).toBe(" ✓ reply Still testing.");
+});
+
+test("agent checks show the target and outcome without exposing routing IDs", () => {
+	const { chat, tui } = setup();
+	const args = { terminal: "850ed034b2580f242559a1aad3d0b877", task: "task-1" };
+	const result = (data: object) => ({ content: [{ type: "text", text: JSON.stringify(data) }], ...ok });
+	tool(chat, tui, "mcp__anvil__agent_read", args, result({ status: "completed", result: "Build\npassed" }));
+	tool(chat, tui, "mcp__anvil__agent_wait", args, result({ status: "working", wait_timed_out: true }));
+	tool(chat, tui, "mcp__anvil__agent_wait", args, result({ status: "failed", error: "Build failed" }));
+	tool(chat, tui, "mcp__anvil__agent_read", args, ok);
+	tool(chat, tui, "mcp__anvil__agent_transcript", { ...args, query: "release" }, ok);
+	tool(chat, tui, "mcp__anvil__agent_interrupt", args, ok);
+	expect(lines(chat)).toEqual([
+		"",
+		" ✓ status bubbly-eagle: completed · Build passed",
+		" ! wait bubbly-eagle: working · wait timed out",
+		" ✗ wait bubbly-eagle: failed · Build failed",
+		" ✓ status bubbly-eagle",
+		" ✓ transcript bubbly-eagle: release",
+		" ✓ interrupt bubbly-eagle",
+	]);
+});
+
+test("subagent sends keep the message alongside the selector", () => {
+	const { chat, tui } = setup();
+	tool(chat, tui, "subagent_send", { id: "sa-123", message: "Check\nlogs" }, ok);
+	tool(chat, tui, "subagent_send", { ids: ["sa-1", "sa-2"], message: "Stop" }, ok);
+	tool(chat, tui, "subagent_send", { batch_id: "batch-1", message: "Stop" }, {
+		...ok, details: { deliveries: [{ ok: true }, { ok: false }] },
+	});
+	expect(lines(chat)).toEqual([
+		"", " ✓ subagent_send sa-123: Check logs", " ✓ subagent_send 2 agents: Stop", " ! subagent_send batch-1: 1/2 delivered · Stop",
+	]);
 });
 
 test("Antigravity actions show as the pi tool that does the same job", () => {
@@ -462,6 +532,7 @@ test("hover underlines a row until the mouse moves elsewhere, and shutdown remov
 test("summaries keep control characters out of the terminal", () => {
 	const { chat, tui } = setup();
 	tool(chat, tui, "custom", { name: "a\x1b[2Jb" }, ok);
+	tool(chat, tui, "mcp__anvil__agent_send", { agent: "a\x1b[2Jb", text: "\x1b]0;test\x07" }, ok);
 	tool(chat, tui, "bash", { command: "echo \x1b]0;x\x07hi" }, ok);
 	const raw = chat.render(60).join("\n");
 	expect(raw).not.toContain("\x1b[2J");

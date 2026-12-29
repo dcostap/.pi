@@ -1,10 +1,11 @@
 import { isAbsolute, relative } from "node:path";
-import { AssistantMessageComponent, ToolExecutionComponent, type ExtensionAPI, type Theme } from "@earendil-works/pi-coding-agent";
+import { AssistantMessageComponent, ToolExecutionComponent, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { Container, truncateToWidth, visibleWidth, type Component, type TuiMouseEvent } from "@earendil-works/pi-tui";
 import { createSpinnerTicker, spinnerFrame } from "../_shared/spinner.ts";
 import { stepsOf, stepsSummary } from "../antigravity/steps.ts";
 import { formatDuration, type ProcessView } from "../background-processes/formatting.ts";
 import { asBashTransfer } from "../background-processes/ui/tool-call.ts";
+import { agentName } from "../subagents/agent-name.ts";
 import { commandLines, programSpans } from "./shell.ts";
 
 // Pi has no transcript grouping API. This extension replaces the render of Pi's chat container. In fullscreen
@@ -20,7 +21,7 @@ type Call = {
 	args: unknown;
 	cwd: string;
 	outputPad: number;
-	result?: { isError: boolean; details?: unknown };
+	result?: { isError: boolean; details?: unknown; content?: { type: string; text?: string }[] };
 	isPartial: boolean;
 	// False for calls that wait for arguments, and for calls from a saved session that never got a result.
 	executionStarted: boolean;
@@ -155,6 +156,89 @@ function summary(state: Call): string {
 	if (!key) return "";
 	const text = oneLine(args[key] as string);
 	return key === "path" || key === "file_path" ? shortPath(state, text) : text;
+}
+
+const agentTools = new Map([
+	["mcp__anvil__agent_send", "send"],
+	["anvil_reply", "reply"],
+	["mcp__anvil__agent_read", "status"],
+	["mcp__anvil__agent_wait", "wait"],
+	["mcp__anvil__agent_transcript", "transcript"],
+	["mcp__anvil__agent_interrupt", "interrupt"],
+	["subagent_send", "subagent_send"],
+]);
+
+const field = (value: unknown) => typeof value === "string" ? oneLine(value) : "";
+function terminalName(value: unknown): string {
+	const id = field(value);
+	return /^[a-f0-9]{32}$/i.test(id) ? agentName(id) : id.slice(0, 8);
+}
+
+// anvil_reply addresses a request, not a terminal. Match it to the incoming message, even after /resume.
+const senders = new Map<string, string>();
+function replyTarget(args: unknown): string {
+	const request = (args as { request?: unknown } | undefined)?.request;
+	return typeof request === "string" ? senders.get(request) ?? "" : "";
+}
+
+function rememberSender(message: { customType: string; details?: unknown }) {
+	if (message.customType !== "anvil-task" && message.customType !== "anvil-steering") return;
+	const details = message.details as { requestId?: unknown; sender?: { name?: unknown; terminal?: unknown } } | undefined;
+	if (typeof details?.requestId !== "string") return;
+	const name = field(details.sender?.name) || terminalName(details.sender?.terminal);
+	if (name) senders.set(details.requestId, name);
+}
+
+function restoreSenders(ctx: ExtensionContext) {
+	senders.clear();
+	for (const entry of ctx.sessionManager.getBranch()) if (entry.type === "custom_message") rememberSender(entry);
+}
+
+function agentSummary(state: Call, label: string, theme: Theme) {
+	const args = (state.args ?? {}) as Record<string, unknown>;
+	let target = field(args.agent) || terminalName(args.terminal);
+	let preview = "";
+	let icon: string | undefined;
+	switch (label) {
+		case "reply":
+			target = replyTarget(args);
+			preview = field(args.text);
+			break;
+		case "send": preview = field(args.text); break;
+		case "subagent_send": {
+			target = field(args.id) || field(args.batch_id);
+			if (args.all_active_and_parked === true) target = "all active and parked";
+			if (Array.isArray(args.ids)) target = args.ids.length === 1 ? field(args.ids[0]) : `${args.ids.length} agents`;
+			preview = field(args.message);
+			// A multi-send can succeed as a tool call even when some deliveries failed.
+			const deliveries = (state.result?.details as { deliveries?: { ok: boolean }[] } | undefined)?.deliveries;
+			if (!state.isPartial && !state.result?.isError && Array.isArray(deliveries) && deliveries.some((item) => item?.ok === false)) {
+				const sent = deliveries.filter((item) => item?.ok).length;
+				icon = sent ? theme.fg("warning", "!") : theme.fg("error", "✗");
+				preview = `${sent}/${deliveries.length} delivered · ${preview}`;
+			}
+			break;
+		}
+		case "transcript": preview = field(args.query) || (args.overview ? "overview" : ""); break;
+		case "status":
+		case "wait": {
+			if (!state.result || state.result.isError || state.isPartial) break;
+			const text = state.result.content?.find((part) => part.type === "text")?.text;
+			if (!text) break;
+			// Anvil returns JSON as MCP text. A truncated or older response still has a useful target.
+			let data;
+			try { data = JSON.parse(text); } catch { break; }
+			target = field(data?.name) || target;
+			const status = field(data?.status);
+			preview = [status, data?.waiting_for_user && "waiting for user", data?.wait_timed_out && "wait timed out",
+				field(data?.error) || field(data?.result)].filter(Boolean).join(" · ");
+			if (status === "failed") icon = theme.fg("error", "✗");
+			else if (data?.wait_timed_out || data?.waiting_for_user || ["interrupted", "disconnected", "stale"].includes(status)) icon = theme.fg("warning", "!");
+			break;
+		}
+	}
+	const recipient = target && theme.fg("accent", target);
+	return { icon, text: recipient + (preview ? theme.fg("muted", (target ? ": " : "") + preview) : "") };
 }
 
 /** One line for each part of a shell command, with its program names. The cache holds one result per call, because spinner frames redraw rows. */
@@ -332,9 +416,11 @@ class Header implements Component {
 		const { theme, row } = this;
 		const calls = row.calls.map(call);
 		const name = calls[0]!.toolName;
+		const agentLabel = agentTools.get(name);
+		const title = agentLabel ?? name;
 		const pad = " ".repeat(calls[0]!.outputPad ?? 1);
 		// Later lines start under the first line's summary.
-		const indent = " ".repeat(pad.length + name.length + 3);
+		const indent = " ".repeat(pad.length + title.length + 3);
 		const wait = name === "bash_bg_wait" ? waitSummary(calls[0]!, theme, width - indent.length) : undefined;
 		let icon: string;
 		if (calls.some((state) => state.executionStarted && (!state.result || state.isPartial))) {
@@ -347,7 +433,11 @@ class Header implements Component {
 		}
 		const muted = (text: string) => text && theme.fg("muted", text);
 		let texts: string[];
-		if (SHELLS.has(name)) {
+		if (agentLabel) {
+			const agent = agentSummary(calls[0]!, agentLabel, theme);
+			texts = [agent.text];
+			icon = agent.icon ?? icon;
+		} else if (SHELLS.has(name)) {
 			// Antigravity says what each command is for. That line comes first, over the command.
 			const purpose = (calls[0]!.args as { summary?: unknown } | undefined)?.summary;
 			texts = typeof purpose === "string" && oneLine(purpose) ? [theme.fg("toolOutput", oneLine(purpose))] : [];
@@ -383,7 +473,7 @@ class Header implements Component {
 		}
 		const lines = (texts.length ? texts : [""]).map((text, index) => {
 			let label = text;
-			if (index === 0) label = theme.fg("toolTitle", theme.bold(name)) + (text ? ` ${label}` : "");
+			if (index === 0) label = theme.fg("toolTitle", theme.bold(title)) + (text ? ` ${label}` : "");
 			if (hovered === row) label = theme.underline(label);
 			return truncateToWidth(index === 0 ? `${pad}${icon} ${label}` : indent + label, width);
 		});
@@ -510,8 +600,9 @@ class Row extends Container {
 		if (!this.compact) return undefined;
 		const key: unknown[] = [width, this.blank, hovered === this, themeVersion, call(this.calls[0]!).outputPad];
 		for (const component of this.calls) {
-			const { args, result, isPartial } = component as unknown as Call;
+			const { toolName, args, result, isPartial } = component as unknown as Call;
 			if (!result || isPartial) return undefined;
+			if (toolName === "anvil_reply") key.push(replyTarget(args));
 			key.push(component, args, result);
 		}
 		return key;
@@ -571,12 +662,12 @@ function renderChat(tui: Tui, theme: Theme, chat: Box, width: number): string[] 
 	let row: Row | undefined;
 	for (const child of chat.children) {
 		if (child instanceof ToolExecutionComponent && !call(child).hideComponent) {
-			// Keep each shell command and wait result separate.
+			// Keep each shell command, wait result and agent interaction separate.
 			const name = call(child).toolName;
 			// Antigravity's bookkeeping shows no row, and does not split a group. A failed one shows.
 			if ((call(child) as { hidden?: boolean }).hidden && !call(child).result?.isError) continue;
 			const first = row && call(row.calls[0]!);
-			if (first && !SHELLS.has(name) && name !== "bash_bg_wait" && first.toolName === name
+			if (first && first.toolName === name && !SHELLS.has(name) && name !== "bash_bg_wait" && !agentTools.has(name)
 				&& !first.result?.isError === !call(child).result?.isError) {
 				row.calls.push(child);
 				continue;
@@ -637,9 +728,16 @@ function findChat(tui: Tui): Box | undefined {
 export default function toolRows(pi: ExtensionAPI) {
 	let restore: (() => void) | undefined;
 
+	pi.on("message_start", ({ message }, ctx) => {
+		if (ctx.mode === "tui" && message.role === "custom") rememberSender(message);
+	});
+	pi.on("session_tree", (_event, ctx) => {
+		if (ctx.mode === "tui") restoreSenders(ctx);
+	});
 	pi.on("session_start", (_event, ctx) => {
 		if (ctx.mode !== "tui") return;
 		restore?.();
+		restoreSenders(ctx);
 		// A widget factory is the only place where an extension receives the TUI without user input.
 		ctx.ui.setWidget(WIDGET, (tui, theme) => {
 			const host = tui as unknown as Tui;
@@ -681,6 +779,7 @@ export default function toolRows(pi: ExtensionAPI) {
 
 	pi.on("session_shutdown", () => {
 		restore?.();
+		senders.clear();
 		restore = undefined;
 	});
 }
