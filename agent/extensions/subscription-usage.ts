@@ -969,6 +969,7 @@ export default function (pi: ExtensionAPI) {
       (data.session !== undefined || data.weekly !== undefined) ? {
         name: providerDisplayName(active), session: data.session, weekly: data.weekly,
         sessionResetAt: data.sessionResetAt, weeklyResetAt: data.weeklyResetAt, checkedAt: data.checkedAt,
+        sessionWindowMinutes: data.sessionWindowMinutes, weeklyWindowMinutes: data.weeklyWindowMinutes,
       } : undefined);
     if (!ctx?.hasUI) return;
 
