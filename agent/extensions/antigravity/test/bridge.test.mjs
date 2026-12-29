@@ -1049,6 +1049,33 @@ ${guide.slice(0, 300)}`);
 		assert.equal(prompts(w).length, 1);
 	},
 
+	async "a model request that fails late, with usage, is an error with its reason, and the next message resumes"() {
+		for (const [status, code] of [["NOT_FOUND", 404], ["UNAVAILABLE", 503], ["RESOURCE_EXHAUSTED", 429]]) {
+			const w = world(`late-${code}`, [{ match: "^go$", steps: [{ text: "partial" }, { text: `\n⚠ ${status} (code ${code}): Google's words.\n` }] }, answer("next")]);
+			await withPi(w, {}, async (pi) => {
+				const from = pi.events.length;
+				await pi.prompt("go");
+				const last = lastAssistant(await pi.messages());
+				assert.equal(last.stopReason, "error");
+				assert.match(last.errorMessage, new RegExp(status));
+				assert.equal(last.usage.cacheRead, 800);
+				assert.ok(!pi.events.slice(from).some((event) => /retry/i.test(event.type)), "pi retried the turn");
+				await pi.prompt("next");
+				assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+			});
+			assert.equal(agyReceived(w, "session/new").length, 1, "the next message should continue the same conversation");
+			assert.deepEqual(prompts(w).map(lastBlock), ["go", "next"]);
+		}
+	},
+
+	async "an answer that only quotes a failure notice is a normal answer"() {
+		const w = world("quoted-notice", [{ match: "^go$", steps: [{ text: "The log says:\n⚠ NOT_FOUND (code 404): Requested entity was not found.\nTry again." }] }]);
+		await withPi(w, {}, async (pi) => {
+			await pi.prompt("go");
+			assert.equal(lastAssistant(await pi.messages()).stopReason, "stop");
+		});
+	},
+
 	async "a subagent-style launch works and its appended prompt reaches the guide"() {
 		const w = world("subagent", [answer("task")]);
 		const file = join(w.root, "role.md");

@@ -51,6 +51,9 @@ const TIMER_TOOL = "schedule";
 const WAKE_TEXT = "Antigravity continued on its own.";
 const PERMISSION_WAIT = /^Can't add this prompt to session .+: the running prompt is waiting for a permission or question answer(?:;|$)/;
 
+/** How `agy` ends the text of a turn whose model request failed: "\n⚠ NOT_FOUND (code 404): …\n". */
+const FAILURE_NOTICE = /(?:^|\n)⚠ ([A-Z_]+) \(code \d+\): [^\n]*\n$/;
+
 const QUOTA_WORDS = /RESOURCE_EXHAUSTED|\b429\b/i;
 const QUOTA =
 	"Antigravity: Google answered RESOURCE_EXHAUSTED (code 429): your plan's quota exceeded for now, or Gemini is too busy. Wait a little or switch to another model, then send your message again.";
@@ -588,28 +591,35 @@ export class Turn {
 		const answer = this.lastAnswer;
 		const stop = answer?.stopReason;
 		const usage = answer?.usage;
+		const failure = FAILURE_NOTICE.exec(this.said)?.[1];
 		this.close();
+		if (usage) this.recordUsage(usage);
 		if (stop === "cancelled") this.finish("aborted", "Operation aborted");
 		else if (stop === "refusal") this.finish("error", "Antigravity refused the turn. Your plan's limit may be spent.");
-		else if (!usage) {
-			// `agy` ends a failed turn (a quota error, for example) with words and no usage.
-			// pi retries errors that name 429, and the bridge refuses that resend, which would
-			// hide the reason. "quota exceeded" is an error that pi does not retry.
+		else if (failure) {
+			// A turn that fails after some model steps still reports usage, so the notice decides.
+			// pi retries errors that name a code such as 429 or 503, and the bridge refuses that
+			// resend, which would hide the reason. So this names only the status: the message text
+			// has the full notice. "quota exceeded" is an error that pi does not retry.
+			this.finish("error", QUOTA_WORDS.test(failure) ? QUOTA : `Antigravity: the model request failed with ${failure}, so the turn stopped early. Send a new message to continue.`);
+		} else if (!usage) {
+			// `agy` can also end a failed turn with other words and no usage.
 			const said = this.said.trim();
 			this.finish("error", QUOTA_WORDS.test(said) ? QUOTA : said || "Antigravity ended the turn without an answer.");
-		} else {
-			const input = Number(usage.inputTokens) || 0;
-			const cached = Math.min(input, Number(usage.cachedReadTokens) || 0);
-			const result = this.output.usage;
-			result.input = input - cached;
-			result.cacheRead = cached;
-			result.cacheWrite = Number(usage.cachedWriteTokens) || 0;
-			result.output = Number(usage.outputTokens) || 0;
-			const thought = Number(usage.thoughtTokens);
-			if (Number.isFinite(thought)) result.reasoning = thought;
-			this.finish(stop === "max_tokens" || stop === "max_turn_requests" ? "length" : "stop");
-		}
+		} else this.finish(stop === "max_tokens" || stop === "max_turn_requests" ? "length" : "stop");
 		this.maybeFinished();
+	}
+
+	private recordUsage(usage: any): void {
+		const input = Number(usage.inputTokens) || 0;
+		const cached = Math.min(input, Number(usage.cachedReadTokens) || 0);
+		const result = this.output.usage;
+		result.input = input - cached;
+		result.cacheRead = cached;
+		result.cacheWrite = Number(usage.cachedWriteTokens) || 0;
+		result.output = Number(usage.outputTokens) || 0;
+		const thought = Number(usage.thoughtTokens);
+		if (Number.isFinite(thought)) result.reasoning = thought;
 	}
 
 	/** Ends the current pi message. Only the turn's last message carries `agy`'s usage. */

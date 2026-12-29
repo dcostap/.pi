@@ -21,6 +21,7 @@ This extension shows the newest Gemini Neon and Hydrogen of your Google AI plan 
 - pi's other tools (subagents, Anvil, todo, fetch, browser and so on) go to `agy` as a loopback MCP server named `pi`. pi's loop runs them, so their rows and results are normal.
 - An action that `agy` runs itself shows as an `agy_action` row with the real result. The tool is hidden from every model's tool list, so it changes no prompt and no cache. With the `tool-rows` extension, each action shows as the pi tool that does the same job: a command as `powershell` (on Windows) or `bash`, with `agy`'s one-line summary of the command over the command itself, and file reads, edits, writes and searches as `read`, `edit`, `write` and `grep`. `agy`'s status checks of its own background tasks show no row.
 - A quota error from Google (`RESOURCE_EXHAUSTED`, code 429) shows as a clear "quota exceeded" error. pi does not retry it.
+- Any other failed model request (`agy` ends its text with `⚠ NOT_FOUND (code 404): …`, for example) ends the turn as an error that names the status, also when `agy` reports usage. pi does not retry it. Your next message continues the same conversation.
 - A pi tool call that runs longer than 150 s answers "still running" with a call id. `agy` then calls `await_result`, because `agy` stops waiting on an MCP call after 180 s.
 
 ## Steps
