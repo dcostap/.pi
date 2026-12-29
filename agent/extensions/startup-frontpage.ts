@@ -1,55 +1,42 @@
 /**
  * Startup Frontpage Extension
  *
- * Owns the visual startup header: branded Pi art beside a small Git overview of
- * the cwd. It shows the current branch with its latest commits, then the other
- * branches: every one checked out in a worktree, plus the most recently active.
- * Checked-out branches show how far they are from the local main branch.
+ * Owns the visual startup header: branded Pi art beside the work that is not in
+ * the main branch yet. A branch is listed if it has commits that main does not
+ * have, or if its worktree has uncommitted changes. Merged branches are not shown.
  */
-
-import { execFile } from "node:child_process";
-import { basename } from "node:path";
 
 import { VERSION, type ExtensionAPI, type ExtensionContext, type Theme } from "@earendil-works/pi-coding-agent";
 import { truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
 import { MAIN_BRANCH_REFS } from "./_shared/git-worktree.ts";
+import { runGit } from "./git-status-widget/git.ts";
 
-const MAX_COMMITS = 4;
-const MAX_OTHER_BRANCHES = 4;
-const GIT_TIMEOUT_MS = 5_000;
+/** Unmerged branches without a worktree are only counted when their last commit is older than this. */
+const RECENT_BRANCH_MS = 30 * 86_400_000;
 const TRAILING_LABEL_GAP = 4;
 
-export interface Commit {
-	hash: string;
+export interface PendingBranch {
+	name: string;
+	/** Commits that the main branch does not have. */
+	ahead: number;
+	/** Changed files in the branch's worktree. Undefined when Git could not read them. */
+	uncommitted: number | undefined;
+	/** Last commit. */
 	subject: string;
 	time: number;
 }
 
-export interface Divergence {
-	ahead: number;
-	behind: number;
-}
-
-export interface Branch {
-	name: string;
-	time: number;
-	/** Upstream state such as "↑2 ↓1" or "gone"; empty when in sync or untracked. */
-	track: string;
-	/** Folder of the worktree this branch is checked out in, if any. */
-	worktree?: string;
-	/** Distance from the main branch, for checked-out branches other than main. */
-	divergence?: Divergence;
-}
-
 export interface GitOverview {
-	/** Current branch name, or undefined for a detached HEAD. */
-	branch?: string;
+	main: string;
+	/** Main's upstream state such as "↑2 ↓1"; empty when in sync or untracked. */
 	track: string;
-	divergence?: Divergence;
-	commits: Commit[];
-	/** Other local branches, most recently committed first. */
-	others: Branch[];
+	/** Most recently committed first. */
+	pending: PendingBranch[];
+	/** Worktrees without a branch that have commits or changes main does not have. */
+	detachedCount: number;
+	/** Unmerged branches that are too old to list. */
+	olderCount: number;
 }
 
 interface Row {
@@ -57,18 +44,14 @@ interface Row {
 	age?: string;
 }
 
-const SEP = "\x1f";
-
-function git(args: string[], cwd: string): Promise<string> {
-	return new Promise((resolvePromise) => {
-		execFile(
-			"git",
-			["--no-optional-locks", ...args],
-			{ cwd, encoding: "utf8", timeout: GIT_TIMEOUT_MS, windowsHide: true, maxBuffer: 4 * 1024 * 1024 },
-			(error, stdout) => resolvePromise(error ? "" : stdout),
-		);
-	});
+interface Worktree {
+	path: string;
+	head: string;
+	/** Undefined for a detached HEAD. */
+	branch?: string;
 }
+
+const SEP = "\x1f";
 
 /** "[ahead 2, behind 1]" -> "↑2 ↓1"; "[gone]" -> "gone". */
 export function formatTrack(track: string): string {
@@ -78,68 +61,82 @@ export function formatTrack(track: string): string {
 	return [ahead && `↑${ahead}`, behind && `↓${behind}`].filter(Boolean).join(" ");
 }
 
-function parseDivergence(aheadBehind: string): Divergence | undefined {
-	const match = /^(\d+) (\d+)$/.exec(aheadBehind);
-	return match ? { ahead: Number(match[1]), behind: Number(match[2]) } : undefined;
-}
-
-export function parseGitOverview(
-	currentBranch: string,
-	logOutput: string,
-	refsOutput: string,
-	mainBranch?: string,
-): GitOverview {
-	const commits = logOutput.split("\n").filter(Boolean).map((line) => {
-		const [hash = "", time = "0", subject = ""] = line.split(SEP);
-		return { hash, time: Number(time) * 1000, subject };
+/** Parses `git worktree list --porcelain`, without bare repositories and deleted folders. */
+export function parseWorktrees(output: string): Worktree[] {
+	return output.split(/\n\n/).flatMap((block) => {
+		const path = /^worktree (.+)$/m.exec(block)?.[1];
+		const head = /^HEAD (.+)$/m.exec(block)?.[1];
+		if (!path || !head || /^prunable/m.test(block)) return [];
+		return [{ path, head, branch: /^branch refs\/heads\/(.+)$/m.exec(block)?.[1] }];
 	});
-
-	const branchName = currentBranch.trim() || undefined;
-	let track = "";
-	let currentDivergence: Divergence | undefined;
-	const others: Branch[] = [];
-	for (const line of refsOutput.split("\n")) {
-		if (!line) continue;
-		const [name = "", time = "0", rawTrack = "", worktreePath = "", aheadBehind = ""] = line.split(SEP);
-		const divergence = worktreePath && name !== mainBranch ? parseDivergence(aheadBehind) : undefined;
-		if (name === branchName) {
-			track = formatTrack(rawTrack);
-			currentDivergence = divergence;
-			continue;
-		}
-		others.push({
-			name,
-			time: Number(time) * 1000,
-			track: formatTrack(rawTrack),
-			worktree: worktreePath ? basename(worktreePath) : undefined,
-			divergence,
-		});
-	}
-
-	return { branch: branchName, track, divergence: currentDivergence, commits, others };
 }
 
-export async function loadGitOverview(cwd: string): Promise<GitOverview | undefined> {
-	const [inside, mainBranches] = await Promise.all([
-		git(["rev-parse", "--is-inside-work-tree"], cwd),
-		git(["for-each-ref", "--format=%(refname:lstrip=2)", ...MAIN_BRANCH_REFS], cwd),
-	]);
-	if (inside.trim() !== "true") return undefined;
-	const mainBranch = mainBranches.split("\n")[0] || undefined;
-	// Git rejects the whole command if the branch to compare with does not exist.
-	const aheadBehind = mainBranch ? `%(ahead-behind:refs/heads/${mainBranch})` : "";
+async function countUncommitted(worktree: string): Promise<number | undefined> {
+	try {
+		const status = await runGit(["status", "--porcelain", "--untracked-files=normal"], worktree);
+		return status.split("\n").filter(Boolean).length;
+	} catch {
+		return undefined;
+	}
+}
 
-	const [currentBranch, log, refs] = await Promise.all([
-		git(["branch", "--show-current"], cwd),
-		git(["log", `-n${MAX_COMMITS}`, `--format=%h${SEP}%ct${SEP}%s`], cwd),
-		git([
+/** Returns undefined outside Git, and when there is no main branch to compare with. */
+export async function loadGitOverview(cwd: string, nowMs: number): Promise<GitOverview | undefined> {
+	const mainBranches = await runGit(["for-each-ref", "--format=%(refname:lstrip=2)", ...MAIN_BRANCH_REFS], cwd);
+	const main = mainBranches.split("\n")[0];
+	if (!main) return undefined;
+
+	const [refs, worktreeList] = await Promise.all([
+		runGit([
 			"for-each-ref",
 			"--sort=-committerdate",
-			`--format=%(refname:lstrip=2)${SEP}%(committerdate:unix)${SEP}%(upstream:track)${SEP}%(worktreepath)${SEP}${aheadBehind}`,
+			`--format=${[
+				"%(refname:lstrip=2)",
+				"%(committerdate:unix)",
+				"%(upstream:track)",
+				`%(ahead-behind:refs/heads/${main})`,
+				"%(subject)",
+			].join(SEP)}`,
 			"refs/heads",
 		], cwd),
+		runGit(["worktree", "list", "--porcelain"], cwd),
 	]);
-	return parseGitOverview(currentBranch, log, refs, mainBranch);
+
+	const uncommittedByBranch = new Map<string, number | undefined>();
+	let detachedCount = 0;
+	await Promise.all(parseWorktrees(worktreeList).map(async ({ path, head, branch }) => {
+		if (branch === main) return;
+		const uncommitted = await countUncommitted(path);
+		if (branch) {
+			uncommittedByBranch.set(branch, uncommitted);
+			return;
+		}
+		const ahead = await runGit(["rev-list", "--count", `refs/heads/${main}..${head}`], cwd);
+		if (uncommitted !== 0 || Number(ahead) > 0) detachedCount++;
+	}));
+
+	let track = "";
+	let olderCount = 0;
+	const pending: PendingBranch[] = [];
+	for (const line of refs.split("\n")) {
+		if (!line) continue;
+		const [name = "", seconds = "0", rawTrack = "", aheadBehind = "", ...subject] = line.split(SEP);
+		if (name === main) {
+			track = formatTrack(rawTrack);
+			continue;
+		}
+		const ahead = Number.parseInt(aheadBehind, 10);
+		const hasWorktree = uncommittedByBranch.has(name);
+		const uncommitted = hasWorktree ? uncommittedByBranch.get(name) : 0;
+		if (ahead === 0 && uncommitted === 0) continue;
+		const time = Number(seconds) * 1000;
+		if (hasWorktree || nowMs - time < RECENT_BRANCH_MS) {
+			pending.push({ name, ahead, uncommitted, subject: subject.join(SEP), time });
+		} else {
+			olderCount++;
+		}
+	}
+	return { main, track, pending, detachedCount, olderCount };
 }
 
 export function formatAge(timestamp: number, nowMs: number): string {
@@ -156,48 +153,49 @@ export function formatAge(timestamp: number, nowMs: number): string {
 	return `${Math.floor(days / 365)}y`;
 }
 
-function formatDivergence(divergence: Divergence | undefined, theme: Theme): string {
-	if (!divergence) return "";
-	const { ahead, behind } = divergence;
-	if (ahead === 0 && behind === 0) return `  ${theme.fg("dim", "up to date")}`;
-	const parts: string[] = [];
-	if (behind > 0) parts.push(theme.fg("warning", `${behind} behind`));
-	if (ahead > 0) parts.push(theme.fg("dim", `${ahead} ahead`));
-	return `  ${parts.join(theme.fg("dim", ", "))}`;
+function plural(count: number, singular: string, pluralForm: string): string {
+	return `${count} ${count === 1 ? singular : pluralForm}`;
 }
 
-/** Tree rows below the cwd: current branch with its commits, then other branches. */
+function pendingState({ ahead, uncommitted }: PendingBranch, theme: Theme): string {
+	const parts: string[] = [];
+	if (ahead > 0) parts.push(theme.fg("toolDiffAdded", plural(ahead, "commit", "commits")));
+	if (uncommitted === undefined) parts.push(theme.fg("error", "status failed"));
+	else if (uncommitted > 0) parts.push(theme.fg("warning", `${uncommitted} uncommitted`));
+	return parts.join(theme.fg("dim", ", "));
+}
+
+/** Rows below the cwd: the main branch, then the work that is not in it. */
 export function overviewRows(overview: GitOverview, theme: Theme, nowMs: number): Row[] {
-	const shown = overview.others.filter((branch, index) => branch.worktree || index < MAX_OTHER_BRANCHES);
-	const hidden = overview.others.length - shown.length;
-	const topLevelCount = 1 + shown.length + (hidden > 0 ? 1 : 0);
-	const branchPrefix = (index: number) => theme.fg("dim", index === topLevelCount - 1 ? "└─ " : "├─ ");
-	const track = (value: string) => value ? `  ${theme.fg("warning", value)}` : "";
+	const { main, track, pending, detachedCount, olderCount } = overview;
+	const rows: Row[] = [
+		{ content: `${theme.bold(theme.fg("accent", main))}${track ? `  ${theme.fg("warning", track)}` : ""}` },
+	];
+	if (pending.length === 0 && detachedCount === 0 && olderCount === 0) return rows;
 
-	const current = overview.branch ?? "detached HEAD";
-	const rows: Row[] = [{ content: `${branchPrefix(0)}${theme.bold(theme.fg("accent", current))}${track(overview.track)}${formatDivergence(overview.divergence, theme)}` }];
+	rows.push({ content: "" }, { content: theme.bold("Not merged") });
 
-	const commitIndent = topLevelCount > 1 ? "│  " : "   ";
-	overview.commits.forEach((commit, index) => {
-		const prefix = `${commitIndent}${index === overview.commits.length - 1 ? "└─ " : "├─ "}`;
+	const states = pending.map((branch) => pendingState(branch, theme));
+	const nameWidth = Math.max(0, ...pending.map((branch) => visibleWidth(branch.name)));
+	const stateWidth = Math.max(0, ...states.map(visibleWidth));
+	pending.forEach((branch, index) => {
+		const state = states[index]!;
+		const namePadding = " ".repeat(nameWidth - visibleWidth(branch.name));
+		const statePadding = " ".repeat(stateWidth - visibleWidth(state));
+		// Without commits of its own, the branch's last commit is from main and says nothing about the work.
+		const subject = branch.ahead > 0 ? theme.fg("dim", branch.subject) : "";
 		rows.push({
-			content: `${theme.fg("dim", prefix)}${theme.fg("toolDiffAdded", commit.hash)}  ${commit.subject}`,
-			age: formatAge(commit.time, nowMs),
-		});
-	});
-
-	shown.forEach((branch, index) => {
-		const worktree = branch.worktree ? `  ${theme.fg("dim", branch.worktree)}` : "";
-		rows.push({
-			content: `${branchPrefix(index + 1)}${branch.name}${track(branch.track)}${formatDivergence(branch.divergence, theme)}${worktree}`,
+			content: `  ${branch.name}${namePadding}  ${state}${statePadding}  ${subject}`,
 			age: formatAge(branch.time, nowMs),
 		});
 	});
 
-	if (hidden > 0) {
-		rows.push({ content: theme.fg("dim", `└─ … ${hidden} more ${hidden === 1 ? "branch" : "branches"}`) });
+	if (detachedCount > 0) {
+		rows.push({ content: theme.fg("dim", `  … ${plural(detachedCount, "detached worktree", "detached worktrees")}`) });
 	}
-
+	if (olderCount > 0) {
+		rows.push({ content: theme.fg("dim", `  … ${plural(olderCount, "older branch", "older branches")}`) });
+	}
 	return rows;
 }
 
@@ -318,9 +316,12 @@ function sideBySideFrontpage(
 	return lines;
 }
 
-function setFrontpage(ctx: ExtensionContext, cwd: string | undefined, overview: GitOverview | undefined): void {
-	// Ages are computed once at load time so the header does not shift as minutes pass.
-	const loadedAt = Date.now();
+function setFrontpage(
+	ctx: ExtensionContext,
+	cwd: string | undefined,
+	overview: GitOverview | undefined,
+	loadedAt: number,
+): void {
 	ctx.ui.setHeader((_tui, theme) => ({
 		render(width: number): string[] {
 			const lines = cwd ? sideBySideFrontpage(cwd, overview, loadedAt, width, theme) : brandLines(theme);
@@ -339,10 +340,13 @@ export default function (pi: ExtensionAPI) {
 		const current = ++generation;
 
 		// Show the brand immediately, then add the Git overview.
-		setFrontpage(ctx, undefined, undefined);
-		const overview = await loadGitOverview(ctx.cwd);
+		// Ages are computed once at load time so the header does not shift as minutes pass.
+		const loadedAt = Date.now();
+		const cwd = ctx.cwd;
+		setFrontpage(ctx, undefined, undefined, loadedAt);
+		const overview = await loadGitOverview(cwd, loadedAt).catch(() => undefined);
 		if (current !== generation) return;
-		setFrontpage(ctx, ctx.cwd, overview);
+		setFrontpage(ctx, cwd, overview, loadedAt);
 	});
 
 	pi.on("session_shutdown", () => {
