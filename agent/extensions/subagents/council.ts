@@ -19,7 +19,9 @@ const postSchema = Type.Object({
 const ok = (text: string) => ({ content: [{ type: "text" as const, text }], details: {} });
 
 export function installCouncilMember(pi: ExtensionAPI) {
-  const allowed = new Set(["read", "ls", "find", "grep", "codex_web_search", "council_post"]);
+  // agy_action only displays what Antigravity already ran. Its bridge refuses to start without it.
+  // Antigravity's own tools bypass this list, so COUNCIL_RULES alone keeps those seats read-only.
+  const allowed = new Set(["read", "ls", "find", "grep", "codex_web_search", "council_post", "agy_action"]);
   pi.on("before_agent_start", () =>
     pi.setActiveTools(
       pi
@@ -37,9 +39,15 @@ export function installCouncilMember(pi: ExtensionAPI) {
     label: "Speak to council",
     description: "Submit a public post, then yield. Start the text with @chair only when you need the chair before the discussion goes quiet.",
     parameters: postSchema,
-    async execute(_id, post) {
+    async execute(_id, post, _signal, _onUpdate, ctx) {
       if (!post.text.trim()) throw Error("Empty post");
-      return { ...ok("Submitted."), details: { text: post.text, reply_to: post.reply_to ?? undefined }, terminate: true };
+      // Antigravity owns its turn and waits for this result, so Pi must not stop before delivering it.
+      const terminate = ctx.model?.provider !== "antigravity";
+      return {
+        ...ok(terminate ? "Submitted." : "Submitted. End your turn now."),
+        details: { text: post.text, reply_to: post.reply_to ?? undefined },
+        terminate,
+      };
     },
   });
 }

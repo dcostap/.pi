@@ -137,7 +137,7 @@ async function runStep(sessionId, step, turn) {
 		if (sibling) await sibling;
 	} else if (step.mcp) {
 		const call = async () => {
-			notify(sessionId, { sessionUpdate: "tool_call", toolCallId: `call_${randomUUID()}`, name: `mcp_pi_${step.mcp.tool}`, status: "pending", kind: "other", title: `Run mcp_pi_${step.mcp.tool}` });
+			notify(sessionId, { sessionUpdate: "tool_call", toolCallId: `call_${randomUUID()}`, name: "call_mcp_tool", status: "in_progress", kind: "execute", title: `MCP Tool ${step.mcp.tool}`, rawInput: { Arguments: step.mcp.args ?? {}, ServerName: "pi", ToolName: step.mcp.tool } });
 			let result = await mcpCall(session, "tools/call", { name: step.mcp.tool, arguments: step.mcp.args ?? {} });
 			record({ event: "mcp_result", tool: step.mcp.tool, result });
 			let text = result?.content?.[0]?.text ?? "";

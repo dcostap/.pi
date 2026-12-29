@@ -145,6 +145,16 @@ function currentModelOf(options: unknown): string | undefined {
 	return typeof option?.currentValue === "string" ? option.currentValue : undefined;
 }
 
+/**
+ * `agy` reports its call to one of pi's tools as `call_mcp_tool` on the server `pi`; earlier
+ * versions named the tool `mcp_pi_<tool>`. Mirroring one as a native action would block
+ * pi on `agy`'s result while `agy` waits for pi to run the tool.
+ */
+function isHostCall(update: any): boolean {
+	if (update.name === "call_mcp_tool") return (update.rawInput ?? update.args)?.ServerName === "pi";
+	return typeof update.name === "string" ? update.name.startsWith("mcp_pi_") : /^(?:Run )?mcp_pi_/.test(String(update.title ?? ""));
+}
+
 export class Conversation {
 	private live: Live | undefined;
 	turn: Turn | undefined;
@@ -795,7 +805,7 @@ export class Conversation {
 				return;
 			case "tool_call":
 				// pi's own tools arrive over MCP; only native actions are mirrored here.
-				if (!(typeof update.name === "string" ? update.name.startsWith("mcp_pi_") : /^(?:Run )?mcp_pi_/.test(String(update.title ?? "")))) turn.actionStarted(update);
+				if (!isHostCall(update)) turn.actionStarted(update);
 				return;
 			case "tool_call_update":
 				turn?.actionUpdated(update);

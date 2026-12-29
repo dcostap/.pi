@@ -4,7 +4,7 @@
 import assert from "node:assert/strict";
 import { chmodSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { agyReceived, ECHO, HYDROGEN, Pi, promptTexts, readJsonl, sleep, textOf, waitFor, world } from "./harness.mjs";
+import { agyReceived, ECHO, EXTENSION, HYDROGEN, Pi, promptTexts, readJsonl, sleep, textOf, waitFor, world } from "./harness.mjs";
 
 const answer = (word) => ({ match: `^${word}$`, steps: [{ text: `answer ${word}` }, { context: 4000 }] });
 const assistants = (messages) => messages.filter((message) => message.role === "assistant");
@@ -1097,6 +1097,31 @@ ${guide.slice(0, 300)}`);
 			assert.match(handoff, /left out for length/);
 			const notices = pi.events.slice(from).filter((event) => event.type === "extension_ui_request" && event.method === "notify");
 			assert.ok(notices.some((event) => event.notifyType === "warning" && /omitted \d+ older/.test(event.message) && /\/compact-with-model/.test(event.message)), JSON.stringify(notices));
+		});
+	},
+
+	async "Gemini council seats start, post, end their turn and answer a broadcast"() {
+		const w = world("council", [
+			{ match: "Council broadcast", steps: [{ text: "nothing to add" }, { context: 200 }] },
+			{ match: "submit your opening", steps: [{ native: {} }, { mcp: { tool: "council_post", args: { text: "OPENING", reply_to: null }, awaitOnRelay: true } }, { context: 100 }] },
+		]);
+		// The seats are child pi processes: they load their extensions from the agent folder.
+		const subagents = join(EXTENSION, "..", "..", "subagents", "index.ts");
+		writeFileSync(join(w.agentDir, "settings.json"), JSON.stringify({ extensions: [EXTENSION, subagents] }));
+		await withPi(w, { model: ECHO, args: ["-e", subagents], envMore: { AGY_BRIDGE_RELAY_MS: "1000" } }, async (pi) => {
+			const seat = { model: "antigravity/gemini-4-hydrogen", thinking: "medium" };
+			await pi.prompt(`FAKE_CALL council_open ${JSON.stringify({ title: "T", brief: "BRIEF", members: [seat, seat] })}`);
+			const quiet = await waitFor(async () => (await pi.messages()).map((message) => textOf(message.content)).find((text) => /^The council is quiet|left the council/.test(text)), 60_000, "the council to go quiet");
+			assert.match(quiet, /council is quiet.*#1 .*OPENING.*#2 .*OPENING/s);
+			const guides = agyReceived(w, "session/new").map((entry) => entry.params._meta.antigravity.systemPrompt.append);
+			assert.equal(guides.length, 2);
+			for (const guide of guides) assert.match(guide, /Never edit files/);
+			// Each seat got its brief and one broadcast, as two turns: no steer into an open one.
+			assert.equal(prompts(w).length, 4);
+			const log = readJsonl(w.agyLog);
+			assert.deepEqual(log.filter((entry) => entry.event === "mcp_result").map((entry) => entry.result.content[0].text), ["Submitted. End your turn now.", "Submitted. End your turn now."]);
+			assert.equal(log.filter((entry) => entry.event === "steer" || entry.event === "await_result").length, 0);
+			await pi.prompt(`FAKE_CALL council_close ${JSON.stringify({ reason: "done" })}`);
 		});
 	},
 };
