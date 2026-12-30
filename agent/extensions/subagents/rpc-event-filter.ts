@@ -18,3 +18,22 @@ export function isUnusedRpcStreamEvent(line: string): boolean {
 	if (!line.startsWith(MESSAGE_UPDATE_PREFIX)) return false;
 	return UNUSED_MESSAGE_DELTAS.some((marker) => line.includes(marker));
 }
+
+const TEXT_DELTA = "\"assistantMessageEvent\":{\"type\":\"text_delta\"";
+const DELTA_KEY = "\"delta\":";
+
+/**
+ * The new text of a `text_delta` line, without parsing the rest of it. A quote inside a JSON string has a backslash,
+ * so the key matches only as a key. Another shape gives undefined, and the text shows when its message ends.
+ */
+export function streamedText(line: string): string | undefined {
+	if (!line.startsWith(MESSAGE_UPDATE_PREFIX) || !line.includes(TEXT_DELTA)) return undefined;
+	const at = line.indexOf(DELTA_KEY, line.indexOf(TEXT_DELTA));
+	if (at < 0 || !line.endsWith("}}")) return undefined;
+	try {
+		const text = JSON.parse(line.slice(at + DELTA_KEY.length, -2));
+		return typeof text === "string" ? text : undefined;
+	} catch {
+		return undefined;
+	}
+}

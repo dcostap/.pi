@@ -78,7 +78,8 @@ import {
 	hierarchyDirectoryForSession,
 	type HierarchySnapshot,
 } from "./hierarchy-registry.ts";
-import { isUnusedRpcStreamEvent } from "./rpc-event-filter.ts";
+import { isUnusedRpcStreamEvent, streamedText } from "./rpc-event-filter.ts";
+import { ANVIL_ACT_EVENT, ANVIL_READ_EVENT, actOnAgent, agentRow, type ActRequest, type ReadRequest } from "./anvil-bridge.ts";
 import { childReportNotification, childRuntimeNotification, childTodoNotification, parseManagedChildEvent } from "./child-protocol.ts";
 import {
 	consumeQueuedCompletion,
@@ -295,6 +296,8 @@ type AgentRecord = SerializedAgent & {
 	contextWindow?: number;
 	contextTokens?: number;
 	finalAnswer: string;
+	/** The text of the assistant message that streams now. Anvil shows it. */
+	liveText?: string;
 	error?: string;
 	lastAssistantStopReason?: string;
 	settling: boolean;
@@ -836,6 +839,8 @@ export class RpcClient {
 			const now = Date.now();
 			this.record.updatedAt = now;
 			this.record.lastObservedAt = now;
+			const text = streamedText(line);
+			if (text) this.record.liveText = (this.record.liveText ?? "") + text;
 			return;
 		}
 		let parsed: any;
@@ -1366,6 +1371,7 @@ export class SubagentManager {
 		}
 		record.client = undefined;
 		record.activeTools.clear();
+		record.liveText = undefined;
 		record.state = "cold";
 		record.settledAt = Date.now();
 		if (record.stopRequested) {
@@ -1414,6 +1420,8 @@ export class SubagentManager {
 			record.todoStatus = childEvent.status ?? undefined;
 			return true;
 		}
+		if (event.type === "agent_start" || event.type === "message_start" || event.type === "message_end" || event.type === "agent_settled") record.liveText = undefined;
+		else if (record.liveText && event.type === "message_update" && event.assistantMessageEvent?.type === "text_start") record.liveText += "\n";
 		const runtimeActivity = applyRuntimeStatusEvent(record, event);
 		if (runtimeActivity) addActivity(record, runtimeActivity, now);
 		if (event.type === "agent_start") {
@@ -3138,7 +3146,7 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 				? { kind: update.kind, id: update.id, title: update.title, runId: update.runId }
 				: update.kind === "completion"
 					? { kind: update.kind, id: update.completion.id, title: update.completion.title, runId: update.completion.runId, outcome: update.completion.outcome }
-					: { kind: update.kind, label: update.label, count: update.completions.length });
+					: { kind: update.kind, label: update.label, count: update.completions.length, ids: update.completions.map((completion) => completion.id) });
 			if (bridgeDir) bridgeOutbox.push(content);
 			else pi.sendMessage({
 				customType: "subagent-updates",
@@ -3179,6 +3187,22 @@ export default async function subagentsExtension(pi: ExtensionAPI) {
 		externalManagedWork.set(event.source, event.pending);
 		publishPendingWork();
 	});
+
+	if (!currentAgentId) {
+		pi.events.on(ANVIL_READ_EVENT, (request: ReadRequest) => {
+			if (!manager || shuttingDown) return;
+			const own = new Set(manager.list().map((record) => record.id));
+			const batches = new Map(mergedById(manager.listBatches(), hierarchyBatches).map((batch) => [batch.id, batch]));
+			request.agents = mergedById(manager.list(), hierarchyRecords).filter((record) => !record.council).map((record) => agentRow(record, {
+				batch: record.batchId ? batches.get(record.batchId) : undefined,
+				managed: own.has(record.id),
+				open: record.id === request.id,
+			}));
+		});
+		pi.events.on(ANVIL_ACT_EVENT, (request: ActRequest) => {
+			if (manager && !shuttingDown) actOnAgent(manager, request);
+		});
+	}
 
 	pi.events.on(TODO_STATUS_EVENT, (event: TodoStatusEvent) => {
 		ownTodoStatus = normalizeTodoStatus(event?.status);
